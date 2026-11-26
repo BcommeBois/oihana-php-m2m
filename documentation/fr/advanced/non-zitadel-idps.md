@@ -1,6 +1,6 @@
 # Fournisseurs d'identité non-Zitadel
 
-`M2MApiClient` adopte par défaut les conventions de [Zitadel](https://zitadel.com), mais le flux sous-jacent ([RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523) `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`) est un standard. La plupart des fournisseurs OAuth2 / OIDC modernes le supportent, avec deux ajustements au maximum :
+`M2MApiClient` adopte par défaut les conventions de [Zitadel](https://zitadel.com), mais le flux sous-jacent ([RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523 §2.1](https://datatracker.ietf.org/doc/html/rfc7523#section-2.1) — l'autorisation par assertion JWT bearer, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`) est un standard. De nombreux fournisseurs OAuth2 / OIDC le supportent, avec deux ajustements au maximum :
 
 1. Le **path du token endpoint** (`tokenPath`).
 2. Le **scope** demandé au token endpoint (`scope`).
@@ -96,15 +96,25 @@ Tout fournisseur OAuth2 qui supporte `grant_type=urn:ietf:params:oauth:grant-typ
 - Le path du token endpoint.
 - Si l'IdP attend `iss` et `sub` égaux au `clientId` (application enregistrée) ou à un identifiant utilisateur (compte de service).
 - La syntaxe de scope requise (certains exigent un paramètre `audience` explicite, que Zitadel encode via le scope `urn:zitadel:iam:org:project:id:<id>:aud`).
+- Quel `aud` il attend dans l'assertion. Le client pose toujours `aud` à l'URL `issuer` résolue — un IdP qui attend plutôt l'URL du token endpoint demande une sous-classe (voir plus bas).
+
+Pour référence, l'assertion signée par le client porte `iss` = `sub` = `userId` (ou `clientId` en l'absence de `userId`), `aud` = `issuer`, `iat` = maintenant − `CLOCK_SKEW_SECONDS` (5 s), `exp` = maintenant + `ASSERTION_TTL_SECONDS` (60 s), et l'en-tête `kid` valant `keyId` — voir [token-lifecycle.md](../token-lifecycle.md#léchange-de-token).
+
+Quel que soit le fournisseur, le client applique les mêmes règles :
+
+- L'`issuer` (et l'`apiBaseUrl`) doivent être en `https://` — `allowInsecure : true` est accepté pour un IdP local en test uniquement, jamais en production.
+- Le token endpoint est appelé **sans suivre les redirections** : configurez le `tokenPath` exact, une redirection répondue par l'IdP lève une `IdentityProviderUnavailableException`.
+- Un `4xx` répondu par l'IdP lève une `KeyfileInvalidException` ; un `5xx`, un `429` ou un `200` sans `access_token` lève une `IdentityProviderUnavailableException`.
 
 ## Ce qui N'EST PAS configurable (pour l'instant)
 
-La release v1.0 actuelle hardcode :
+La release 2.0 hardcode :
 
 - Le grant type (`urn:ietf:params:oauth:grant-type:jwt-bearer`).
 - L'algorithme de signature (`RS256`).
 - Le format de requête du token endpoint (corps form-encoded avec `grant_type` + `scope` + `assertion`).
+- L'`aud` de l'assertion (l'URL `issuer`).
 
-Si vous avez besoin d'un grant type différent (`client_credentials` avec `client_assertion`), d'un algorithme de signature différent (`RS512`, `ES256`), ou d'un format de requête différent, **héritez de `M2MApiClient` et surchargez `getToken()`** — voir [extending-the-client.md](extending-the-client.md).
+Si vous avez besoin d'un autre flux (par exemple l'authentification du client par assertion JWT, RFC 7523 §2.2, avec `client_assertion` + `client_assertion_type`), d'un algorithme de signature différent (`RS512`, `ES256`), ou d'un format de requête différent, **héritez de `M2MApiClient` et surchargez `getToken()`** — en tenant compte des contraintes listées dans [extending-the-client.md](extending-the-client.md#remplacer-léchange-de-token) (état privé, cache de token et retry sur 401).
 
-Les contributions pour rendre cela configurable en v2.0 sont les bienvenues — ouvrez une issue sur [github.com/BcommeBois/oihana-php-m2m/issues](https://github.com/BcommeBois/oihana-php-m2m/issues).
+Les contributions pour rendre cela configurable dans une version future sont les bienvenues — ouvrez une issue sur [github.com/BcommeBois/oihana-php-m2m/issues](https://github.com/BcommeBois/oihana-php-m2m/issues).

@@ -1,74 +1,104 @@
 # Gestion des erreurs
 
-`M2MApiClient` lève trois catégories d'exceptions, chacune avec une signification distincte et une action de récupération recommandée.
+Tout échec que `M2MApiClient` lève volontairement hérite de `oihana\m2m\exceptions\M2MException`. Attrapez la racine
+pour tout traiter d'un coup, ou l'une de ses filles pour réagir à une seule cause.
 
 ## Catalogue des exceptions
 
-| Exception                                     | Quand elle est levée                                                                                                                  | Action recommandée                                                                              |
-|-----------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
-| `RuntimeException`                            | Le keyfile est malformé à la construction (manque `key`, `keyId`, ou les deux `userId`/`clientId` ; `issuer` / `apiBaseUrl` non résolvable). | Corriger le JSON du keyfile ou fournir le champ manquant via une surcharge constructeur. Levée une fois à la construction ; n'atteint jamais le runtime. |
-| `KeyfileInvalidException`                     | L'IdP a refusé l'assertion JWT bearer au token endpoint, OU l'API ressource a retourné 401 deux fois de suite avec deux tokens neufs distincts. | Re-télécharger un keyfile neuf depuis l'UI admin. Le service a peut-être été roté, désactivé ou supprimé côté serveur. |
-| `GuzzleHttp\Exception\GuzzleException`        | Échec HTTP / réseau sous-jacent (DNS, timeout, handshake TLS, …).                                                                     | Réessayer avec backoff exponentiel. Si persistant, vérifier la connectivité réseau et la santé de l'API ressource. |
+| Exception | Quand elle est levée | Action recommandée |
+|---|---|---|
+| `KeyfileInvalidException` | Le fournisseur d'identité **refuse** l'assertion JWT bearer (un `4xx` au point d'échange : clé révoquée, expirée ou inconnue), la clé privée **ne peut pas signer**, ou l'API répond `401` deux fois de suite avec deux jetons neufs distincts. | Demander un nouveau keyfile. Réessayer avec le même ne sert à rien. |
+| `IdentityProviderUnavailableException` | Le fournisseur d'identité **n'a pas pu répondre** : panne réseau, `5xx`, `429`, une redirection, ou un `200` sans jeton d'accès. `getStatusCode()` (ou `null` s'il est injoignable) et `getRetryAfter()`. | Réessayer plus tard, après `getRetryAfter()` secondes s'il est donné. **Le keyfile n'est pas en cause** : ne pas en demander un nouveau. |
+| `ApiResponseException` | L'API ressource a répondu **autre chose qu'un `2xx`** : un refus, une ressource absente, une requête invalide, une limite de débit, une panne, un corps d'erreur JSON ou une page HTML. | Lire `getStatusCode()` et `getReason()`, puis voir le tableau plus bas. `isRetryable()` dit si une nouvelle tentative peut réussir. |
+| `GuzzleHttp\Exception\GuzzleException` | Une panne réseau pendant l'appel à **l'API ressource** (DNS, délai dépassé, échange TLS, …). Non enveloppée. | Réessayer avec un délai croissant. Si ça persiste, vérifier la connectivité et l'état de l'API. |
+| `InvalidArgumentException` | Un chemin de requête qui pourrait quitter l'hôte de l'API (il doit commencer par une seule `/`), ou un `issuer` / `apiBaseUrl` qui n'est pas une URL absolue en `https://`. Levée **avant** tout envoi. | Corriger le code appelant ou la configuration. |
+| `RuntimeException` | Le keyfile est malformé à la construction (`key`, `keyId`, ou à la fois `userId` et `clientId` manquants ; `issuer` / `apiBaseUrl` introuvables), ou `fromKeyfile()` ne peut pas lire le fichier. | Corriger le keyfile ou fournir le champ manquant par le constructeur. |
 
-## Pattern d'appel défensif
+## `ApiResponseException` en détail
+
+Quand l'API répond un corps d'erreur JSON, l'exception en garde deux champs :
+
+| Méthode | Ce qu'elle rend |
+|---|---|
+| `getStatusCode()` | Le code HTTP (`401`, `403`, `404`, `503`, …). |
+| `getReason()` | Le champ `reason` du corps : un **code stable**, la valeur sur laquelle aiguiller. `null` si le corps n'en a pas. |
+| `getDetails()` | Le champ `details` (ou `message` si `details` manque) : une explication lisible, qui peut changer sans préavis. |
+| `getRetryAfter()` | L'en-tête `Retry-After`, en secondes, ou `null`. |
+| `getBody()` | Le corps brut, tel que reçu (un corps d'erreur JSON, une page HTML, ou rien). |
+| `isRetryable()` | `true` pour `429`, `502`, `503`, `504` : la même requête peut réussir plus tard. `false` pour un refus ou une requête invalide. |
+
+Ce que veut dire un code, en général, et quoi faire :
+
+| Code | Sens | Action |
+|---|---|---|
+| `400` | La requête est invalide (un paramètre hors bornes, par exemple). | Corriger la requête ; `getDetails()` dit ce qui ne va pas. |
+| `401` avec une raison (ex. `service_inactive`, `service_expired`, `account_disabled`) | L'API refuse l'identité M2M elle-même : elle est désactivée, expirée, ou son propriétaire l'est. Un jeton neuf n'y changerait rien : le client ne **réessaie pas**. | Contacter l'administrateur de l'API : le service doit être réactivé ou renouvelé. |
+| `403` | L'identité est connue mais pas autorisée : une permission manquante, ou une adresse d'appel non permise. | Vérifier les permissions du service, ou l'adresse depuis laquelle vous appelez. |
+| `404` | La ressource n'existe pas. | Vérifier le chemin ou l'identifiant. |
+| `429` | Trop de requêtes. | Attendre `getRetryAfter()` secondes. |
+| `502`, `503`, `504` | L'API ou sa passerelle est indisponible pour l'instant. | Réessayer plus tard, après `getRetryAfter()` secondes s'il est donné. |
+| `500` | Une erreur dans l'API. | La signaler à l'administrateur de l'API, avec l'heure de l'appel. |
+
+Les codes de raison dépendent de l'API appelée : demandez-en la liste à son administrateur.
+
+## Schéma d'appel défensif
 
 ```php
 use oihana\m2m\M2MApiClient;
+use oihana\m2m\exceptions\ApiResponseException;
+use oihana\m2m\exceptions\IdentityProviderUnavailableException;
 use oihana\m2m\exceptions\KeyfileInvalidException;
 use GuzzleHttp\Exception\GuzzleException;
 
 try
 {
-    $client = M2MApiClient::fromKeyfile( '/secrets/m2m-keyfile.json' ) ;
-    $widgets = $client->get( '/widgets' ) ;
+    $client  = M2MApiClient::fromKeyfile( '/secrets/m2m-keyfile.json' ) ;
+    $widgets = $client->get( '/widgets?limit=100' ) ;
+}
+catch( ApiResponseException $e )
+{
+    if( $e->isRetryable() )
+    {
+        // 429 / 502 / 503 / 504 : prévoir un nouvel essai après $e->getRetryAfter() secondes.
+    }
+    else
+    {
+        // Un refus ou une requête invalide : réessayer donne la même réponse.
+        $logger->error( 'M2M call refused' , [ 'status' => $e->getStatusCode() , 'reason' => $e->getReason() , 'details' => $e->getDetails() ] ) ;
+    }
+}
+catch( IdentityProviderUnavailableException $e )
+{
+    // Le fournisseur d'identité est en panne : réessayer plus tard. Le keyfile est bon.
+    $logger->warning( 'Identity provider unavailable' , [ 'status' => $e->getStatusCode() , 'retryAfter' => $e->getRetryAfter() ] ) ;
 }
 catch( KeyfileInvalidException $e )
 {
-    // Action opérateur requise. Page on-call.
-    $logger->critical( 'M2M keyfile invalide' , [ 'error' => $e->getMessage() ] ) ;
+    // Une action de l'exploitant est nécessaire : le keyfile est refusé.
+    $logger->critical( 'M2M keyfile refused' , [ 'error' => $e->getMessage() ] ) ;
     throw $e ;
 }
 catch( GuzzleException $e )
 {
-    // Échec transitoire. Réessayer avec backoff.
-    $logger->warning( 'Échec HTTP M2M' , [ 'error' => $e->getMessage() ] ) ;
-    // … programmer un retry …
-}
-catch( \RuntimeException $e )
-{
-    // Erreur de configuration. Corriger le keyfile ou les arguments constructeur.
-    $logger->critical( 'Mauvaise configuration M2M' , [ 'error' => $e->getMessage() ] ) ;
-    throw $e ;
+    // Panne réseau avec l'API : réessayer avec un délai croissant.
+    $logger->warning( 'M2M network failure' , [ 'error' => $e->getMessage() ] ) ;
 }
 ```
 
-## Ce qui N'EST PAS une exception
+## Pourquoi réessayer un `401` une fois, et pas toujours ?
 
-`M2MApiClient` ne lève **pas** d'exception sur les réponses HTTP 2xx, 3xx, 4xx (autres que 401), ou 5xx. L'enveloppe JSON décodée est retournée et l'appelant est responsable d'inspecter le statut — par exemple pour réessayer sur 5xx ou pour faire remonter un 403 comme erreur d'autorisation.
+La règle de relance distingue un **jeton périmé**, une **identité refusée** et un **keyfile mort** :
 
-Si vous avez besoin d'un comportement « exception sur erreur », héritez de `M2MApiClient` et surchargez `decodeResponse()` pour lever sur non-2xx — voir [advanced/extending-the-client.md](advanced/extending-the-client.md).
+- **Un `401` sans raison définitive → cache vidé, nouvel échange, requête rejouée.** Le cas le plus courant est un jeton
+  qui a expiré plus tôt que la marge ne le prévoyait. Un nouvel échange réussit presque toujours.
+- **Un `401` dont la `reason` est définitive → `ApiResponseException` tout de suite.** L'API refuse l'identité elle-même
+  (désactivée, expirée) : un nouveau jeton serait refusé de la même façon. La liste est
+  `M2MApiClient::FINAL_UNAUTHORIZED_REASONS` ; surchargez `isFinalUnauthorized()` pour reconnaître les codes d'une autre
+  API.
+- **Deux `401` de suite avec deux jetons neufs distincts → `KeyfileInvalidException`.** L'`ApiResponseException`
+  précédente est gardée dans `getPrevious()`.
 
-## Pourquoi deux 401 consécutifs ?
+## Ce qui a changé en 2.0
 
-La politique de retry sur 401 distingue un **token périmé** (cache miss après une révocation côté serveur) d'un **keyfile mort** (l'IdP n'accepte plus les assertions signées avec cette clé).
-
-- **Un 401 → invalidation du cache + échange neuf + replay.** Le cas le plus fréquent est un token expiré plus vite que la marge de sécurité ne l'avait prédit (dérive d'horloge, révocation côté IdP, …). Un échange neuf réussit presque toujours.
-- **Deux 401 d'affilée avec deux tokens neufs distincts → `KeyfileInvalidException`.** L'IdP a émis un token tout neuf et l'API ressource l'a quand même rejeté. Le keyfile lui-même est le problème — action opérateur requise.
-
-Cela évite à la fois les nouveaux échanges inutiles (quand l'échec n'est pas lié à l'auth) et les boucles silencieuses sur token (quand le keyfile est mort).
-
-## Mapper les réponses d'erreur
-
-Si votre API retourne des enveloppes d'erreur structurées (par ex. JSON-API, RFC 7807), inspectez le tableau retourné directement :
-
-```php
-$response = $client->get( '/widgets/42' ) ;
-
-if( isset( $response[ 'error' ] ) )
-{
-    // Erreur niveau application : 4xx avec un corps JSON.
-    throw new MyDomainException( $response[ 'error' ][ 'message' ] ?? 'Erreur inconnue' ) ;
-}
-```
-
-Pour un dispatch basé sur le code de statut, héritez de `M2MApiClient` et surchargez `decodeResponse()` (ou `call()`) pour capturer le statut de la réponse avant le décodage — voir le guide [extending-the-client](advanced/extending-the-client.md).
+En 1.x, tout code autre que `401` revenait comme un tableau décodé — souvent vide — sans son code HTTP, et une panne du
+fournisseur d'identité était annoncée comme un keyfile invalide. Voir [upgrading.md](upgrading.md).

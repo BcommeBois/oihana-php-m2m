@@ -4,16 +4,20 @@ This guide walks you from a fresh `composer require` to a successful authenticat
 
 ## Prerequisites
 
-- **PHP 8.4+** with the `json` extension enabled (default).
+- **PHP 8.4+** with the `json` and `openssl` extensions enabled (both usually are by default).
 - **Composer** installed locally.
 - A **keyfile JSON** for an M2M service account, obtained from the API administrator. See [keyfile-format.md](keyfile-format.md) for the schema.
 - The API's **base URL**, the IdP's **issuer URL**, and the requested **OAuth2 scope**. Modern keyfiles already carry these — you only need them if you're working with a legacy keyfile or want to override at runtime.
 
+The library pulls in two packages only : `firebase/php-jwt` (to sign the assertion) and `guzzlehttp/guzzle` (to talk HTTP).
+
 ## Step 1 — Install
 
 ```shell
-composer require oihana/php-m2m
+composer require oihana/php-m2m:^2.0
 ```
+
+Upgrading from a 1.x release ? See [upgrading.md](upgrading.md).
 
 ## Step 2 — Place the keyfile securely
 
@@ -39,6 +43,8 @@ $client = M2MApiClient::fromKeyfile( '/etc/my-service/secrets/m2m-keyfile.json' 
 
 The factory reads the JSON, validates required fields (`key`, `keyId`, and one of `userId` / `clientId`), and resolves `issuer` / `apiBaseUrl` / `scope` from the keyfile contents.
 
+Both `issuer` and `apiBaseUrl` must be absolute `https://` URLs : anything else throws an `InvalidArgumentException` at construction, before any request is sent.
+
 ## Step 4 — Call the API
 
 ```php
@@ -46,25 +52,29 @@ The factory reads the JSON, validates required fields (`key`, `keyId`, and one o
 $widgets = $client->get( '/widgets' ) ;
 
 // POST — create a resource
-$created = $client->post( '/widgets' , [ 'name' => 'Foo' , 'price' => 9.99 ] ) ;
+$created = $client->post( '/widgets' , [ 'name' => 'Model A widget' , 'price' => 9.99 ] ) ;
 
 // PATCH — partial update
 $updated = $client->patch( '/widgets/42' , [ 'price' => 12.50 ] ) ;
 
 // PUT — full replace
-$replaced = $client->put( '/widgets/42' , [ 'name' => 'Bar' , 'price' => 14.00 ] ) ;
+$replaced = $client->put( '/widgets/42' , [ 'name' => 'Model B widget' , 'price' => 14.00 ] ) ;
 
 // DELETE — remove a resource
 $client->delete( '/widgets/42' ) ;
 ```
 
-All verbs return the **decoded JSON envelope** as an associative `array<string, mixed>`. An empty array is returned when the body is not a JSON object (e.g. for `204 No Content` responses).
+All verbs return the **decoded JSON envelope** of a `2xx` answer as an associative `array<string, mixed>`. An empty array is returned when the body is not a JSON object (e.g. for `204 No Content` responses). Any answer that is not a `2xx` throws an `ApiResponseException` — see step 5.
+
+A path must start with a single `/` and hold no backslash (`/widgets`, not `widgets`, `//other-host/…` or `https://…`). The client refuses any other form with an `InvalidArgumentException` before attaching the Bearer, so the token never leaves the API host.
 
 ## Step 5 — Handle errors
 
-Wrap calls in a `try / catch` to distinguish a dead keyfile from a transient network failure:
+Every failure the client raises on purpose extends `oihana\m2m\exceptions\M2MException`. Catch the three concrete classes to tell a dead keyfile from an identity provider outage and from an API refusal :
 
 ```php
+use oihana\m2m\exceptions\ApiResponseException;
+use oihana\m2m\exceptions\IdentityProviderUnavailableException;
 use oihana\m2m\exceptions\KeyfileInvalidException;
 use GuzzleHttp\Exception\GuzzleException;
 
@@ -74,14 +84,27 @@ try
 }
 catch( KeyfileInvalidException $e )
 {
-    // The keyfile was rejected by the IdP or the API.
-    // Action : re-download a fresh keyfile from the admin UI.
+    // The keyfile is refused : the IdP answered a 4xx to the assertion, the private key
+    // cannot sign, or the API refused two distinct fresh tokens in a row.
+    // Action : ask the API administrator for a fresh keyfile.
     error_log( 'M2M keyfile invalid: ' . $e->getMessage() ) ;
+}
+catch( IdentityProviderUnavailableException $e )
+{
+    // The IdP is unreachable, answered a 5xx / 429 / redirection, or a 200 without token.
+    // The keyfile is NOT at fault. Action : retry later, after getRetryAfter() seconds when known.
+    error_log( 'M2M identity provider unavailable: ' . $e->getMessage() ) ;
+}
+catch( ApiResponseException $e )
+{
+    // The API answered something else than a 2xx : 403, 404, 422, 5xx, …
+    // getStatusCode(), getReason() and getDetails() say why ; isRetryable() is true for 429 / 502 / 503 / 504.
+    error_log( 'M2M API refusal: ' . $e->getMessage() ) ;
 }
 catch( GuzzleException $e )
 {
-    // Network / DNS / 5xx / 403 / … . Retry later.
-    error_log( 'M2M HTTP failure: ' . $e->getMessage() ) ;
+    // Network failure on the API call (DNS, TLS, timeout). Retry later.
+    error_log( 'M2M network failure: ' . $e->getMessage() ) ;
 }
 ```
 
@@ -94,12 +117,15 @@ For local testing, point a staging keyfile at a different API:
 ```php
 $client = M2MApiClient::fromKeyfile
 (
-    keyfilePath : '/etc/my-service/secrets/staging-keyfile.json' ,
-    apiBaseUrl  : 'http://localhost:8000'
+    keyfilePath   : '/etc/my-service/secrets/staging-keyfile.json' ,
+    apiBaseUrl    : 'http://localhost:8000' ,
+    allowInsecure : true    // 🚨 local tests only — never in production
 ) ;
 ```
 
 Same syntax for `$issuer`, `$scope`, `$tokenPath`, and `$http` (a pre-configured Guzzle client).
+
+`allowInsecure : true` is required as soon as the issuer or the API base URL is an `http://` URL. Never set it in production : the signed assertion and the access token would travel in clear.
 
 ## Step 7 — (Optional) Pre-warm the token cache
 
@@ -110,6 +136,14 @@ $accessToken = $client->getToken() ;  // performs the token exchange (or returns
 ```
 
 The returned token can also be fed to a third-party HTTP library if you need a one-off call outside `M2MApiClient`.
+
+## Keep the client out of logs and caches
+
+The client holds a private key and, once warmed, an access token. It protects them on its own :
+
+- `var_dump()` and `print_r()` show `***` (`M2MApiClient::MASK`) in place of the private key and of the cached token ;
+- the keyfile argument carries `#[\SensitiveParameter]`, so it does not appear in stack traces ;
+- `serialize()` throws a `LogicException` — do not put the client in a session or a cache, build it again where you need it.
 
 ## Next steps
 

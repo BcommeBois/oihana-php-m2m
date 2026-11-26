@@ -4,7 +4,7 @@ namespace tests\oihana\m2m;
 
 use oihana\m2m\M2MApiClient;
 
-use xyz\oihana\schema\constants\auth\TokenRequestValue;
+use oihana\m2m\schema\TokenRequestValue;
 
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
@@ -12,7 +12,7 @@ use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use RuntimeException;
 
-use xyz\oihana\schema\auth\Keyfile;
+use oihana\m2m\schema\Keyfile;
 
 /**
  * Tests for the M2MApiClient construction + auto-sufficient keyfile

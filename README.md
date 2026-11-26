@@ -4,7 +4,7 @@
 
 Lightweight, OIDC-compliant **Machine-to-Machine (M2M) HTTP client** for APIs protected by JWT.
 
-Implements the OAuth 2.0 `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` flow ([RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523)) so a service account can sign a short-lived JWT assertion with its own RSA key, exchange it at the identity provider's token endpoint for an access token, and call a protected API with `Authorization: Bearer …`.
+Implements the OAuth 2.0 JWT bearer authorization grant (`urn:ietf:params:oauth:grant-type:jwt-bearer`, [RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523)) so a service account can sign a short-lived JWT assertion with its own RSA key, exchange it at the identity provider's token endpoint for an access token, and call a protected API with `Authorization: Bearer …`.
 
 Designed for [Zitadel](https://zitadel.com) out of the box, compatible with any RFC 7523-compliant identity provider (Auth0, Keycloak, …) via a configurable token endpoint path.
 
@@ -15,22 +15,26 @@ Designed for [Zitadel](https://zitadel.com) out of the box, compatible with any 
 ## ✨ Features
 
 - **Two-line setup** from a self-sufficient keyfile JSON — no global config, no service container required.
-- **Proactive token caching** — one IdP exchange per ~59 minutes (configurable safety margin).
-- **Reactive 401 retry** — handles clock drift, premature revocation, and key rotation with one transparent re-exchange.
-- **Strongly typed errors** — `KeyfileInvalidException` distinguishes a dead keyfile from a transient network glitch.
+- **Proactive token caching** — one IdP exchange per ~59 minutes (`REFRESH_SAFETY_MARGIN`).
+- **Reactive 401 retry** — handles clock drift and premature revocation with one transparent re-exchange, and never retries a `401` that a fresh token cannot fix.
+- **Strongly typed errors** — every non-`2xx` answer raises an `ApiResponseException` carrying its status, `reason` and `Retry-After` ; a dead keyfile (`KeyfileInvalidException`) is told apart from an identity provider that is down (`IdentityProviderUnavailableException`).
+- **Secure by default** — `https://` required, the Bearer never leaves the API host, the token endpoint follows no redirection, and the private key never shows in a `var_dump()` or a stack trace.
+- **Few dependencies** — `firebase/php-jwt` and `guzzlehttp/guzzle` only, both majors of each supported.
 - **IdP-agnostic** — defaults to Zitadel's `/oauth/v2/token`, override `$tokenPath` for Auth0, Keycloak, …
 - **Subclass-friendly** — `call()`, `doRequest()`, `decodeResponse()` are `protected` extension hooks for instrumentation, correlation IDs, custom envelopes.
 - **Zero hidden state** — pass your own Guzzle client to inject middlewares (logging, retry-on-5xx, telemetry).
 
 ## 📦 Installation
 
-> **Requires [PHP 8.4+](https://php.net/releases/)**
+> **Requires [PHP 8.4+](https://php.net/releases/)** with `ext-json` and `ext-openssl`.
 
 Install via [Composer](https://getcomposer.org):
 
 ```shell
-composer require oihana/php-m2m
+composer require oihana/php-m2m:^2.0
 ```
+
+Upgrading from 1.x ? See [documentation/en/upgrading.md](documentation/en/upgrading.md).
 
 ## 🚀 Quick Start
 
@@ -77,12 +81,14 @@ A typical use case is pointing a staging keyfile at a local API for end-to-end t
 ```php
 $client = M2MApiClient::fromKeyfile
 (
-    keyfilePath : '/secrets/staging-keyfile.json' ,
-    apiBaseUrl  : 'http://localhost:8000'         // override apiBaseUrl
+    keyfilePath   : '/secrets/staging-keyfile.json' ,
+    apiBaseUrl    : 'http://localhost:8000' ,        // override apiBaseUrl
+    allowInsecure : true                             // http:// for a local test only — never in production
 ) ;
 ```
 
-Same for `$issuer`, `$scope`, `$tokenPath`, and the underlying Guzzle `$http` client.
+Same for `$issuer`, `$scope`, `$tokenPath`, and the underlying Guzzle `$http` client. Without `allowInsecure`, an
+`http://` URL is refused.
 
 ## 🌐 Identity provider compatibility
 
@@ -106,8 +112,9 @@ $client = new M2MApiClient
 ## 🔁 Token lifecycle
 
 - **Proactive refresh** — the access token is cached in memory with its `expires_in` and reused for every call until 60 seconds before its expiration (`REFRESH_SAFETY_MARGIN`). No exchange happens for ~59 minutes on a typical IdP default.
-- **Reactive retry on 401** — if the resource API rejects the cached Bearer (clock drift, key rotation, IdP hiccup), the client invalidates its cache, performs **one** fresh exchange, and replays the request once. If the retry still fails with 401, a `KeyfileInvalidException` is thrown.
-- **Other failures bubble up** — only HTTP 401 triggers the refresh-and-retry. Network errors, 5xx, 403 (denied) bubble up as-is so they are never masked by a useless re-exchange.
+- **Reactive retry on 401** — if the resource API rejects the cached Bearer (clock drift, premature revocation), the client invalidates its cache, performs **one** fresh exchange, and replays the request once. If the retry still fails with 401, a `KeyfileInvalidException` is thrown.
+- **Final 401 are not retried** — a `401` whose `reason` says the identity itself is refused (`service_inactive`, `service_expired`, `account_disabled` : `FINAL_UNAUTHORIZED_REASONS`) raises an `ApiResponseException` at once.
+- **Other failures raise at once** — only a `401` triggers the refresh-and-retry ; every other non-`2xx` answer raises an `ApiResponseException`, never masked by a useless re-exchange.
 
 See [documentation/en/token-lifecycle.md](documentation/en/token-lifecycle.md) for the full sequence diagram.
 
@@ -115,6 +122,8 @@ See [documentation/en/token-lifecycle.md](documentation/en/token-lifecycle.md) f
 
 ```php
 use oihana\m2m\M2MApiClient;
+use oihana\m2m\exceptions\ApiResponseException;
+use oihana\m2m\exceptions\IdentityProviderUnavailableException;
 use oihana\m2m\exceptions\KeyfileInvalidException;
 use GuzzleHttp\Exception\GuzzleException;
 
@@ -122,31 +131,41 @@ try
 {
     $data = $client->get( '/widgets' ) ;
 }
+catch( ApiResponseException $e )
+{
+    // The API answered something else than a 2xx.
+    // $e->getStatusCode(), $e->getReason(), $e->getDetails() ; retry later only if $e->isRetryable().
+}
+catch( IdentityProviderUnavailableException $e )
+{
+    // The identity provider is down. Retry later : the keyfile is fine.
+}
 catch( KeyfileInvalidException $e )
 {
-    // Keyfile is no longer accepted by the IdP or the API.
-    // Action : re-download a fresh keyfile from the admin UI.
+    // The keyfile is refused. Action : ask for a fresh keyfile.
 }
 catch( GuzzleException $e )
 {
-    // Network / non-401 failure (timeout, DNS, 5xx, …). Retry later.
+    // Network failure with the API (timeout, DNS, TLS, …). Retry later.
 }
 ```
+
+Every exception of the library extends `oihana\m2m\exceptions\M2MException`.
 
 See [documentation/en/error-handling.md](documentation/en/error-handling.md).
 
 ## 🧩 Extending the client
 
-`call()`, `doRequest()`, and `decodeResponse()` are `protected` extension hooks. Subclass `M2MApiClient` to add per-request instrumentation, correlation IDs, tenant headers, or to support non-JSON envelopes — without rewriting the public verb methods.
+`call()`, `doRequest()`, `decodeResponse()`, `buildUrl()`, `isFinalUnauthorized()`, `readRetryAfter()` and `toApiResponseException()` are `protected` extension hooks. Subclass `M2MApiClient` to add per-request instrumentation, correlation IDs, tenant headers, or to support non-JSON envelopes — without rewriting the public verb methods.
 
 ```php
 class TracingM2MClient extends M2MApiClient
 {
-    protected function doRequest( string $method , string $path , ?array $body , string $token ) :\GuzzleHttp\Psr7\Response
+    protected function doRequest( string $method , string $url , ?array $body , #[\SensitiveParameter] string $token ) :\Psr\Http\Message\ResponseInterface
     {
-        $started = microtime( true ) ;
-        $response = parent::doRequest( $method , $path , $body , $token ) ;
-        $this->logger->info( "M2M $method $path" , [ 'ms' => ( microtime( true ) - $started ) * 1000 ] ) ;
+        $started  = microtime( true ) ;
+        $response = parent::doRequest( $method , $url , $body , $token ) ;
+        $this->logger->info( "M2M $method $url" , [ 'status' => $response->getStatusCode() , 'ms' => ( microtime( true ) - $started ) * 1000 ] ) ;
         return $response ;
     }
 }
@@ -167,17 +186,19 @@ Topics covered:
 - Keyfile format — full field reference, security considerations.
 - Token lifecycle — caching, proactive refresh, reactive retry on 401.
 - Error handling — exception catalogue + recommended recovery actions.
-- Tips & best practices — typed constants from `oihana/php-enums` + `oihana/php-files` to avoid magic strings.
+- Tips & best practices — typed constants to avoid magic strings.
+- Upgrading — from 1.x to 2.0.
 - Advanced — HTTP client injection, subclassing for instrumentation, non-Zitadel IdPs.
 
 ## 🧪 Running the tests
 
 ```shell
 composer install
-composer test
+composer test      # PHPUnit
+composer analyse   # PHPStan, level max
 ```
 
-The unit suite covers the constructor contract, the `fromKeyfile` factory, and the override semantics (including the configurable `tokenPath`). The full token-exchange path is integration-level and exercised end-to-end against a real identity provider.
+The unit suite covers the constructor contract and the `fromKeyfile` factory, and the critical path without any network : the signed assertion (checked with the public key), the token exchange and its cache, the retry on a stale token, every exception, the request paths and the masking of the secrets — with Guzzle's `MockHandler` and an RSA key generated for the run.
 
 ## 🛠 Generating the API documentation
 
@@ -198,6 +219,8 @@ This project is licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENS
 - 📧 Email : marc@ooop.fr
 
 ## 🔗 Related libraries
+
+Not required by this library — optional companions for a broader catalogue of constants and schemas.
 
 - [oihana/php-enums](https://github.com/BcommeBois/oihana-php-enums) — strongly-typed PHP constant enumerations (HTTP, JWT, OAuth, …)
 - [oihana/php-schema](https://github.com/BcommeBois/oihana-php-schema) — Schema.org-aligned data structures, including the `Keyfile` schema

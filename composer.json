@@ -7,10 +7,9 @@
         "m2m" ,
         "machine-to-machine" ,
         "oauth2" ,
-        "oidc" ,
+        "OIDC" ,
         "jwt" ,
         "jwt-bearer" ,
-        "client-credentials" ,
         "api-client" ,
         "zitadel"
     ] ,
@@ -30,8 +29,9 @@
         "source" : "https://github.com/BcommeBois/oihana-php-m2m"
     } ,
     "scripts" : {
-        "doc"  : "rm -rf docs && mkdir docs && cp -r assets docs/assets && ./vendor/bin/phpdoc -c phpdoc.xml -v" ,
-        "test" : "./vendor/bin/phpunit"
+        "analyse" : "./vendor/bin/phpstan analyse" ,
+        "doc"     : "rm -rf docs && mkdir docs && cp -r assets docs/assets && ./vendor/bin/phpdoc -c phpdoc.xml -v" ,
+        "test"    : "./vendor/bin/phpunit"
     } ,
     "autoload" : {
         "psr-4" : {
@@ -46,19 +46,17 @@
     "require" : {
         "php"               : ">=8.4" ,
         "ext-json"          : "*" ,
-        "firebase/php-jwt"  : "^7.0" ,
-        "guzzlehttp/guzzle" : "^7.8" ,
-        "oihana/php-enums"  : "dev-main" ,
-        "oihana/php-files"  : "dev-main" ,
-        "oihana/php-schema" : "dev-main"
+        "ext-openssl"       : "*" ,
+        "firebase/php-jwt"  : "^6.10 || ^7.0" ,
+        "guzzlehttp/guzzle" : "^7.8 || ^8.0"
     } ,
     "require-dev" : {
-        "ext-xdebug"             : "*" ,
-        "phpunit/phpunit"        : "^12" ,
+        "phpunit/phpunit"        : "^13" ,
+        "phpstan/phpstan"        : "^2.1" ,
         "nunomaduro/collision"   : "^8.8" ,
         "phpdocumentor/shim"     : "^3.8"
     } ,
-    "minimum-stability" : "dev" ,
+    "minimum-stability" : "stable" ,
     "prefer-stable" : true ,
     "config" : {
         "allow-plugins" : {

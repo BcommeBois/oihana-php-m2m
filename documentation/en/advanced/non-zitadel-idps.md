@@ -1,6 +1,6 @@
 # Non-Zitadel identity providers
 
-`M2MApiClient` defaults to [Zitadel](https://zitadel.com)'s conventions, but the underlying flow ([RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523) `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`) is a standard. Most modern OAuth2 / OIDC providers support it, with two adjustments at most :
+`M2MApiClient` defaults to [Zitadel](https://zitadel.com)'s conventions, but the underlying flow ([RFC 7521](https://datatracker.ietf.org/doc/html/rfc7521) + [RFC 7523 §2.1](https://datatracker.ietf.org/doc/html/rfc7523#section-2.1) — the JWT bearer authorization grant, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`) is a standard. Many OAuth2 / OIDC providers support it, with two adjustments at most :
 
 1. The **token endpoint path** (`tokenPath`).
 2. The **scope** requested at the token endpoint (`scope`).
@@ -96,15 +96,25 @@ Any OAuth2 provider that supports `grant_type=urn:ietf:params:oauth:grant-type:j
 - The token endpoint path.
 - Whether they expect `iss` and `sub` to be the `clientId` (registered application) or a user identifier (service account).
 - The required scope syntax (some require an explicit `audience` parameter, which Zitadel encodes via the `urn:zitadel:iam:org:project:id:<id>:aud` scope).
+- Which `aud` it expects in the assertion. The client always sets `aud` to the resolved `issuer` URL — an IdP that expects the token endpoint URL instead needs a subclass (see below).
+
+For reference, the assertion the client signs carries `iss` = `sub` = `userId` (or `clientId` when there is no `userId`), `aud` = `issuer`, `iat` = now − `CLOCK_SKEW_SECONDS` (5 s), `exp` = now + `ASSERTION_TTL_SECONDS` (60 s), and the `kid` header set to `keyId` — see [token-lifecycle.md](../token-lifecycle.md#the-token-exchange).
+
+Whatever the provider, the client applies the same rules :
+
+- The `issuer` (and the `apiBaseUrl`) must be `https://` — `allowInsecure : true` is accepted for a local IdP in tests only, never in production.
+- The token endpoint is called **without following redirections** : configure the exact `tokenPath`, a redirect answered by the IdP raises an `IdentityProviderUnavailableException`.
+- A `4xx` answered by the IdP raises a `KeyfileInvalidException` ; a `5xx`, a `429` or a `200` without `access_token` raises an `IdentityProviderUnavailableException`.
 
 ## What is NOT configurable (yet)
 
-The current v1.0 release hard-codes:
+The 2.0 release hard-codes:
 
 - The grant type (`urn:ietf:params:oauth:grant-type:jwt-bearer`).
 - The signing algorithm (`RS256`).
 - The token endpoint request format (form-encoded body with `grant_type` + `scope` + `assertion`).
+- The assertion's `aud` (the `issuer` URL).
 
-If you need a different grant type (`client_credentials` with `client_assertion`), a different signing algorithm (`RS512`, `ES256`), or a different request format, **subclass `M2MApiClient` and override `getToken()`** — see [extending-the-client.md](extending-the-client.md).
+If you need a different flow (for instance client authentication by JWT assertion, RFC 7523 §2.2, with `client_assertion` + `client_assertion_type`), a different signing algorithm (`RS512`, `ES256`), or a different request format, **subclass `M2MApiClient` and override `getToken()`** — mind the constraints listed in [extending-the-client.md](extending-the-client.md#replacing-the-token-exchange) (private state, token cache and 401 retry).
 
-Contributions to make these configurable in v2.0 are welcome — open an issue at [github.com/BcommeBois/oihana-php-m2m/issues](https://github.com/BcommeBois/oihana-php-m2m/issues).
+Contributions to make these configurable in a future version are welcome — open an issue at [github.com/BcommeBois/oihana-php-m2m/issues](https://github.com/BcommeBois/oihana-php-m2m/issues).

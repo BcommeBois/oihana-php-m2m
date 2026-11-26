@@ -1,57 +1,68 @@
 # Étendre le client
 
-`M2MApiClient` expose trois méthodes `protected` comme **hooks d'extension** — héritez et surchargez-les pour ajouter de l'instrumentation par requête, des en-têtes personnalisés, ou la gestion d'enveloppes non-JSON sans réécrire les méthodes verbe publiques.
+`M2MApiClient` expose un ensemble de méthodes `protected` comme **hooks d'extension** — héritez et surchargez-les pour ajouter de l'instrumentation par requête, des en-têtes personnalisés, la gestion d'enveloppes non-JSON ou les codes d'erreur d'une autre API, sans réécrire les méthodes publiques des verbes.
 
-> 💡 Les exemples ci-dessous utilisent les constantes typées de `oihana/php-enums` et `oihana/php-files` (déjà dépendances requises) plutôt que des magic strings — voir [Astuces & bonnes pratiques](../tips.md) pour le rationnel et le catalogue complet des constantes.
+> 💡 Les exemples ci-dessous utilisent les constantes typées livrées avec la bibliothèque (`oihana\m2m\enums\*`, `oihana\m2m\files\FileMimeType`) et les `GuzzleHttp\RequestOptions` de Guzzle lui-même plutôt que des magic strings — voir [Astuces & bonnes pratiques](../tips.md) pour le rationnel et le catalogue complet des constantes.
 
 ## Hooks d'extension
 
-| Méthode                                                                                            | Rôle                                                                                                |
-|----------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
-| `call( string $method , string $path , ?array $body = null ) :array`                               | Instrumentation par requête, amendements à la politique de retry, identifiants de corrélation.       |
-| `doRequest( string $method , string $path , ?array $body , string $token ) :Response`              | Injecter des en-têtes additionnels (tenant, corrélation, observabilité), modifier la requête sortante.|
-| `decodeResponse( Response $response ) :array`                                                      | Supporter des payloads non-JSON, imposer une enveloppe typée, lever sur non-2xx, …                  |
+| Méthode                                                                                                 | Rôle                                                                                                 |
+|---------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| `buildUrl( string $path ) :string`                                                                      | Construit l'URL absolue d'un chemin et vérifie qu'elle reste sur l'hôte de l'API. À surcharger seulement pour durcir la vérification ; appelez toujours `parent::buildUrl()`. |
+| `call( string $method , string $path , ?array $body = null ) :array`                                    | Le cycle complet d'une requête : URL, token, retry sur 401, traduction des erreurs, décodage.        |
+| `doRequest( string $method , string $url , ?array $body , string $token ) :ResponseInterface`           | Envoie une requête avec le Bearer. Injecter des en-têtes (tenant, corrélation, observabilité), chronométrer l'appel. |
+| `decodeResponse( ResponseInterface $response ) :array`                                                  | Décode le corps d'une réponse **2xx**. Supporter des payloads non-JSON, imposer une enveloppe typée, … |
+| `isFinalUnauthorized( ?string $reason ) :bool`                                                          | Dit si un `401` portant ce `reason` ne doit PAS être réessayé. Par défaut : `FINAL_UNAUTHORIZED_REASONS`. |
+| `readRetryAfter( ResponseInterface $response ) :?int`                                                   | Lit l'en-tête `Retry-After` (secondes ou date HTTP) d'une réponse.                                   |
+| `toApiResponseException( ResponseInterface $response ) :ApiResponseException`                           | Construit l'exception d'une réponse non-2xx, en lisant `reason` et `details` (ou `message`) dans son corps JSON. |
 
-Les trois sont documentées en PHPDoc sur la classe elle-même. Appelez toujours `parent::xxx()` sauf si vous voulez intentionnellement contourner le comportement parent (par ex. pour sauter la politique de retry sur 401 dans `call()`).
+`ResponseInterface` est `Psr\Http\Message\ResponseInterface`. Deux points à garder en tête :
 
-## Exemple 1 — timing de requête + identifiants de corrélation
+- `doRequest()` reçoit l'**URL absolue**, déjà vérifiée par `buildUrl()` — envoyez-la telle quelle, ne la reconstruisez jamais à partir du chemin.
+- `decodeResponse()` ne voit que des réponses `2xx` : quand il s'exécute, `call()` a déjà transformé tout autre statut en `ApiResponseException` (ou en `KeyfileInvalidException` après deux `401`).
+
+Tous les hooks sont documentés en PHPDoc sur la classe elle-même. Appelez toujours `parent::xxx()` sauf si vous voulez intentionnellement contourner le comportement parent.
+
+## Exemple 1 — timing de requête + IDs de corrélation
 
 ```php
 use oihana\m2m\M2MApiClient;
-use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 
 class TracingM2MClient extends M2MApiClient
 {
     public function __construct
     (
+        #[\SensitiveParameter]
         array                     $keyfile ,
         private LoggerInterface   $logger  ,
-        ?string                   $issuer     = null ,
-        ?string                   $apiBaseUrl = null ,
-        ?\GuzzleHttp\Client       $http       = null ,
-        ?string                   $scope      = null ,
-        ?string                   $tokenPath  = null
+        ?string                   $issuer        = null ,
+        ?string                   $apiBaseUrl    = null ,
+        ?\GuzzleHttp\Client       $http          = null ,
+        ?string                   $scope         = null ,
+        ?string                   $tokenPath     = null ,
+        bool                      $allowInsecure = false
     )
     {
-        parent::__construct( $keyfile , $issuer , $apiBaseUrl , $http , $scope , $tokenPath ) ;
+        parent::__construct( $keyfile , $issuer , $apiBaseUrl , $http , $scope , $tokenPath , $allowInsecure ) ;
     }
 
-    protected function doRequest( string $method , string $path , ?array $body , string $token ) :Response
+    protected function doRequest( string $method , string $url , ?array $body , #[\SensitiveParameter] string $token ) :ResponseInterface
     {
         $correlationId = bin2hex( random_bytes( 8 ) ) ;
         $started       = microtime( true ) ;
 
         try
         {
-            $response = parent::doRequest( $method , $path , $body , $token ) ;
+            $response = parent::doRequest( $method , $url , $body , $token ) ;
 
             $this->logger->info
             (
-                'Requête M2M' ,
+                'M2M request' ,
                 [
                     'method'         => $method ,
-                    'path'           => $path ,
+                    'url'            => $url ,
                     'status'         => $response->getStatusCode() ,
                     'correlation_id' => $correlationId ,
                     'duration_ms'    => ( microtime( true ) - $started ) * 1000 ,
@@ -64,10 +75,10 @@ class TracingM2MClient extends M2MApiClient
         {
             $this->logger->error
             (
-                'Échec requête M2M' ,
+                'M2M request failed' ,
                 [
                     'method'         => $method ,
-                    'path'           => $path ,
+                    'url'            => $url ,
                     'correlation_id' => $correlationId ,
                     'error'          => $e->getMessage() ,
                 ]
@@ -78,45 +89,64 @@ class TracingM2MClient extends M2MApiClient
 }
 ```
 
-## Exemple 2 — injecter un en-tête tenant à chaque appel
+Ne journalisez jamais `$token` : c'est le token d'accès. `doRequest()` n'est appelé que pour les appels à l'API, pas pour l'échange de token — journalisez l'échange avec un middleware Guzzle (voir [http-client-injection.md](http-client-injection.md)).
+
+## Exemple 2 — injecter un en-tête tenant sur chaque appel
+
+Le client Guzzle du parent est `private`. Pour envoyer la requête vous-même, gardez votre propre référence au client et passez la même au parent :
 
 ```php
 use oihana\m2m\M2MApiClient;
-use oihana\enums\http\AuthScheme;
-use oihana\enums\http\GuzzleOption;
-use oihana\enums\http\HttpHeader;
-use oihana\files\enums\FileMimeType;
-use GuzzleHttp\Psr7\Response;
+use oihana\m2m\enums\AuthScheme;
+use oihana\m2m\enums\HttpHeader;
+use oihana\m2m\files\FileMimeType;
+use GuzzleHttp\Client;
 use GuzzleHttp\RequestOptions;
+use Psr\Http\Message\ResponseInterface;
 
 class TenantedM2MClient extends M2MApiClient
 {
     public function __construct
     (
+        #[\SensitiveParameter]
         array   $keyfile  ,
-        private string $tenantId ,
-        ?string $issuer     = null ,
-        ?string $apiBaseUrl = null ,
-        ?\GuzzleHttp\Client $http = null ,
-        ?string $scope      = null ,
-        ?string $tokenPath  = null
+        string  $tenantId ,
+        ?string $issuer        = null ,
+        ?string $apiBaseUrl    = null ,
+        ?Client $http          = null ,
+        ?string $scope         = null ,
+        ?string $tokenPath     = null ,
+        bool    $allowInsecure = false
     )
     {
-        parent::__construct( $keyfile , $issuer , $apiBaseUrl , $http , $scope , $tokenPath ) ;
+        $this->tenantId  = $tenantId ;
+        $this->transport = $http ?? new Client
+        (
+            [
+                RequestOptions::CONNECT_TIMEOUT => self::DEFAULT_CONNECT_TIMEOUT ,
+                RequestOptions::TIMEOUT         => self::DEFAULT_TIMEOUT ,
+                RequestOptions::VERIFY          => true ,
+            ]
+        ) ;
+
+        parent::__construct( $keyfile , $issuer , $apiBaseUrl , $this->transport , $scope , $tokenPath , $allowInsecure ) ;
     }
 
-    protected function doRequest( string $method , string $path , ?array $body , string $token ) :Response
+    private string $tenantId ;
+
+    private Client $transport ;
+
+    protected function doRequest( string $method , string $url , ?array $body , #[\SensitiveParameter] string $token ) :ResponseInterface
     {
-        // Ajouter l'en-tête tenant en plus des en-têtes parent.
-        // Approche la plus simple : refaire la requête nous-mêmes avec les en-têtes fusionnés.
         $options =
         [
-            GuzzleOption::HEADERS =>
+            RequestOptions::HEADERS =>
             [
                 HttpHeader::AUTHORIZATION => AuthScheme::prefix( AuthScheme::BEARER ) . $token ,
                 HttpHeader::ACCEPT        => FileMimeType::JSON ,
                 'X-Tenant-Id'             => $this->tenantId ,    // en-tête spécifique à l'application — pas de constante
             ] ,
+            RequestOptions::HTTP_ERRORS => false ,                // ⚠️ à garder : call() lit le statut lui-même
         ] ;
 
         if( $body !== null )
@@ -124,79 +154,140 @@ class TenantedM2MClient extends M2MApiClient
             $options[ RequestOptions::JSON ] = $body ;
         }
 
-        /** @var Response $response */
-        $response = $this->getHttp()->request( $method , $this->getApiBaseUrl() . $path , $options ) ;
-
-        return $response ;
+        return $this->transport->request( $method , $url , $options ) ;
     }
-
-    // Ajoutez des accesseurs si les champs privés sont requis.
-    // Alternative : déclarez-les protected dans une variante sub-class-friendly de la lib.
 }
 ```
 
-> **Note sur les champs privés** : les `$http` et `$apiBaseUrl` parent sont `private`. Si vous avez besoin d'un accès direct, soit vous injectez votre propre client Guzzle à la construction (voir [http-client-injection.md](http-client-injection.md)), soit vous forkez et élevez ces champs en `protected` pour une variante custom.
+> **Note sur `http_errors`** : le `doRequest()` du parent envoie chaque requête avec `http_errors => false`. Une surcharge qui envoie la requête elle-même doit faire de même — sinon Guzzle lève sur le `401` avant que `call()` ne puisse le réessayer, et sur toute autre erreur avant que `call()` ne puisse la transformer en `ApiResponseException`.
 
-> **Note sur les constantes** : `GuzzleOption::HEADERS`, `HttpHeader::AUTHORIZATION`, `AuthScheme::prefix(AuthScheme::BEARER)`, `FileMimeType::JSON` viennent de `oihana/php-enums` et `oihana/php-files` (déjà requis par `oihana/php-m2m`). Voir [Astuces & bonnes pratiques](../tips.md) pour le catalogue complet.
+> **Alternative sans héritage** : un en-tête statique peut aussi être ajouté par un `Middleware::mapRequest()` Guzzle poussé sur la handler stack du client injecté — voir [http-client-injection.md](http-client-injection.md). Il s'applique alors aussi à l'échange de token.
 
-## Exemple 3 — enveloppe typée avec sémantique « lever sur erreur »
+## Exemple 3 — déballer une enveloppe typée
+
+Supposons que l'API enveloppe chaque réponse réussie dans `{ "result": { … } }`. Surchargez `decodeResponse()` pour retourner l'objet intérieur et refuser un `2xx` qui ne suit pas l'enveloppe :
 
 ```php
 use oihana\m2m\M2MApiClient;
-use oihana\enums\http\HttpStatusCode;
-use oihana\enums\Output;
-use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\ResponseInterface;
 
-class StrictM2MClient extends M2MApiClient
+class EnvelopeM2MClient extends M2MApiClient
 {
-    protected function decodeResponse( Response $response ) :array
+    protected function decodeResponse( ResponseInterface $response ) :array
     {
-        $status = $response->getStatusCode() ;
-
-        if( HttpStatusCode::getType( $status ) === Output::ERROR )
+        if( $response->getStatusCode() === 204 )
         {
-            throw new \RuntimeException
-            (
-                sprintf
-                (
-                    'L\'API M2M a retourné %d %s : %s' ,
-                    $status ,
-                    HttpStatusCode::getDescription( $status ) ?? 'Inconnu' ,
-                    substr( (string) $response->getBody() , 0 , 400 )
-                )
-            ) ;
+            return [] ;
         }
 
-        return parent::decodeResponse( $response ) ;
+        $envelope = parent::decodeResponse( $response ) ;
+
+        if( !is_array( $envelope[ 'result' ] ?? null ) )
+        {
+            throw new \UnexpectedValueException( 'The API answered a 2xx without a `result` object.' ) ;
+        }
+
+        return $envelope[ 'result' ] ;
     }
 }
 ```
 
-> `HttpStatusCode::getType()` retourne `Output::SUCCESS / REDIRECT / ERROR / INFO` selon la plage du code de statut — plus besoin de retenir si les erreurs 5xx commencent à 500 ou à 600. Voir [Astuces & bonnes pratiques](../tips.md#recette-4--inspection-typée-du-code-de-statut).
+Inutile d'inspecter le statut pour les erreurs ici : `decodeResponse()` ne s'exécute que sur des réponses `2xx`, le surcharger n'interfère donc jamais avec le retry sur 401 ni avec `ApiResponseException`.
 
-> ⚠️ Attention : si vous surchargez `decodeResponse()` pour lever sur `>= 400`, la politique de retry sur 401 dans `call()` ne se déclenchera plus — `call()` vérifie le statut de la réponse **avant** de déléguer à `decodeResponse()`, mais une exception levée remonte quoi qu'il arrive. Pour préserver le retry-on-401, surchargez aussi `call()` et intégrez-y la logique « lever sur erreur ».
+## Exemple 4 — contourner ou amender la politique de retry sur 401
 
-## Exemple 4 — contourner la politique de retry sur 401
-
-Pour un endpoint où vous préféreriez voir le 401 remonter brut (par ex. un health check explicite `/auth/whoami`) :
+Pour un endpoint où vous préférez voir le 401 remonter brut (par ex. un health check explicite `/auth/whoami`), déclarez tout `401` final :
 
 ```php
+use oihana\m2m\M2MApiClient;
+
 class NoRetryM2MClient extends M2MApiClient
 {
-    protected function call( string $method , string $path , ?array $body = null ) :array
+    protected function isFinalUnauthorized( ?string $reason ) :bool
     {
-        // Sauter la branche retry-on-401 du parent.
-        $response = $this->doRequest( $method , $path , $body , $this->getToken() ) ;
-        return $this->decodeResponse( $response ) ;
+        return true ; // tout 401 est levé aussitôt en ApiResponseException, sans nouvel échange
     }
 }
 ```
+
+Pour garder le retry mais reconnaître les codes d'une autre API, ajoutez-les à la liste par défaut :
+
+```php
+use oihana\m2m\M2MApiClient;
+
+class AcmeM2MClient extends M2MApiClient
+{
+    protected function isFinalUnauthorized( ?string $reason ) :bool
+    {
+        return in_array( $reason , [ 'client_suspended' , 'contract_ended' ] , true )
+            || parent::isFinalUnauthorized( $reason ) ;
+    }
+}
+```
+
+Préférez ce hook à une surcharge de `call()` : une surcharge de `call()` doit toujours passer par `buildUrl()`, et toujours transformer chaque réponse non-2xx en exception via `toApiResponseException()`, sans quoi elle perdrait les garanties du parent.
+
+## Exemple 5 — lire le corps d'erreur d'une autre API
+
+Le `toApiResponseException()` par défaut lit `reason` et `details` (ou `message`) à la racine d'un corps d'erreur JSON. Pour une API qui répond `{ "error": { "code": "…", "message": "…" } }` :
+
+```php
+use oihana\m2m\M2MApiClient;
+use oihana\m2m\exceptions\ApiResponseException;
+use Psr\Http\Message\ResponseInterface;
+
+class AcmeErrorsM2MClient extends M2MApiClient
+{
+    protected function toApiResponseException( ResponseInterface $response ) :ApiResponseException
+    {
+        $raw   = (string) $response->getBody() ;
+        $data  = json_decode( $raw , true ) ;
+        $error = is_array( $data ) && is_array( $data[ 'error' ] ?? null ) ? $data[ 'error' ] : [] ;
+
+        return new ApiResponseException
+        (
+            $response->getStatusCode() ,
+            is_string( $error[ 'code'    ] ?? null ) ? $error[ 'code'    ] : null ,
+            is_string( $error[ 'message' ] ?? null ) ? $error[ 'message' ] : null ,
+            $this->readRetryAfter( $response ) ,
+            $raw
+        ) ;
+    }
+}
+```
+
+Le `reason` construit ici est aussi celui que reçoit `isFinalUnauthorized()` pour un `401`.
+
+## Remplacer l'échange de token
+
+`getToken()` est public et peut être surchargé — pour un autre algorithme de signature, des claims supplémentaires, ou un autre grant. Trois contraintes avant de s'y lancer :
+
+- **L'état du parent est privé** : le cache de token, le client Guzzle, le keyfile, l'issuer, le scope et le chemin du token endpoint. Votre sous-classe garde ses propres copies, depuis ses arguments de constructeur, et son propre cache.
+- **Le retry sur 401 s'appuie sur le cache.** Sur un `401`, `call()` vide le cache du parent, puis rappelle `getToken()`. Une sous-classe qui a son propre cache doit le vider aussi, sinon elle rend le token périmé et le rejeu finit en `KeyfileInvalidException`. L'endroit le plus simple est `doRequest()` :
+
+  ```php
+  protected function doRequest( string $method , string $url , ?array $body , #[\SensitiveParameter] string $token ) :ResponseInterface
+  {
+      $response = parent::doRequest( $method , $url , $body , $token ) ;
+
+      if( $response->getStatusCode() === 401 )
+      {
+          $this->forgetToken() ; // votre propre cache
+      }
+
+      return $response ;
+  }
+  ```
+
+- **Gardez le sens des exceptions**, pour que les blocs `catch` des appelants fonctionnent toujours : `KeyfileInvalidException` quand l'IdP refuse l'assertion, `IdentityProviderUnavailableException` quand il ne peut pas répondre. Envoyez l'échange avec `allow_redirects => false` et `http_errors => false`, comme le parent.
+
+Les constantes de `oihana\m2m\schema` (`Keyfile`, `JwtClaim`, `JWTAlgorithm`, `TokenRequestField`, `TokenRequestValue`, `TokenResponseField`) couvrent les noms de champs dont une telle surcharge a besoin.
 
 ## Quand NE PAS hériter
 
-Pour la majorité des cas, préférez :
+Pour la plupart des cas d'usage, préférez :
 
-- Les **middlewares Guzzle** pour les préoccupations HTTP transversales (logs, retry-on-5xx, télémétrie) — voir [http-client-injection.md](http-client-injection.md).
-- Les **surcharges constructeur** pour les ajustements par environnement (autre `apiBaseUrl`, autre `tokenPath`, autre `scope`).
+- **Les middlewares Guzzle** pour les préoccupations HTTP transversales (logs, retry-on-5xx, télémétrie) — voir [http-client-injection.md](http-client-injection.md).
+- **Les surcharges constructeur** pour les ajustements par environnement (`apiBaseUrl` différent, `tokenPath` différent, `scope` différent).
 
-N'héritez que lorsque vous avez besoin d'un comportement qui dépend du cycle de vie de `M2MApiClient` (cache de token, politique de retry, décodage de réponse) — c'est-à-dire un comportement que les middlewares HTTP purs ne peuvent pas exprimer.
+N'héritez que si vous avez besoin d'un comportement qui dépend du cycle de vie de `M2MApiClient` (cache de token, politique de retry, décodage de réponse, traduction des erreurs) — c'est-à-dire un comportement que des middlewares HTTP purs ne peuvent pas exprimer.

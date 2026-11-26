@@ -9,6 +9,10 @@
 - [Getting started](getting-started.md) — install + first call in under 2 minutes.
 - [Keyfile format](keyfile-format.md) — full field reference, security considerations.
 
+### Upgrading
+
+- [Upgrading from 1.x to 2.0](upgrading.md) — the breaking changes of 2.0 and how to adapt your code.
+
 ### Runtime behaviour
 
 - [Token lifecycle](token-lifecycle.md) — caching, proactive refresh, reactive retry on 401.
@@ -16,7 +20,7 @@
 
 ### Best practices
 
-- [Tips & best practices](tips.md) — typed constants from `oihana/php-enums` + `oihana/php-files` to avoid magic strings.
+- [Tips & best practices](tips.md) — the typed constants shipped with the library, to avoid magic strings ; `oihana/php-enums` and friends as optional add-ons.
 
 ### Advanced
 

@@ -2,21 +2,21 @@
 
 namespace oihana\m2m\exceptions ;
 
-use RuntimeException;
-
 /**
- * Thrown when the keyfile is no longer accepted, either by the
- * identity provider (the JWT bearer assertion gets refused at the
- * token endpoint) or by the resource API (two consecutive 401 with
- * distinct fresh tokens).
+ * Thrown when the keyfile is refused : by the identity provider (the token
+ * endpoint turns the JWT bearer assertion down with a `4xx`), by the RSA layer
+ * (the private key cannot sign), or by the resource API (two consecutive `401`
+ * with distinct fresh tokens).
  *
- * Hint to the operator : the application has likely been rotated,
- * deactivated or deleted server-side. Download a fresh keyfile from
- * the admin UI.
+ * Hint to the operator : the key has likely been rotated, revoked or has
+ * expired. Ask for a fresh keyfile. Retrying with the same one does not help.
+ *
+ * Not thrown when the identity provider cannot be reached or answers with a
+ * `5xx` : that is an {@see IdentityProviderUnavailableException}.
  *
  * @package oihana\m2m\exceptions
  * @author  Marc Alcaraz
  */
-class KeyfileInvalidException extends RuntimeException
+class KeyfileInvalidException extends M2MException
 {
 }
