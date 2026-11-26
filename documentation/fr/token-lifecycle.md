@@ -24,6 +24,8 @@ Code consommateur            M2MApiClient                  Fournisseur d'identit
      │  ◀──── tableau décodé ──── │                                                          │
 ```
 
+Avec un [cache partagé](#partager-le-token-entre-processus), `getToken()` regarde dedans avant d'échanger, et y écrit le token obtenu.
+
 `buildUrl()` passe en premier : le chemin doit commencer par un seul `/`, et l'URL obtenue doit garder le schéma, l'hôte et le port de `apiBaseUrl`. Sinon une `InvalidArgumentException` est levée avant qu'aucun token ne soit demandé ni aucune requête envoyée.
 
 ## L'échange de token
@@ -53,7 +55,7 @@ La requête au token endpoint ne suit **aucune redirection** (`allow_redirects =
 
 ## Rafraîchissement proactif
 
-Le token caché est réutilisé pour chaque appel jusqu'à **`REFRESH_SAFETY_MARGIN` secondes avant son expiration dure** (défaut : 60 s). Le cache vit en mémoire, dans l'instance du client : deux instances, ou deux processus PHP, font chacun leur propre échange.
+Le token caché est réutilisé pour chaque appel jusqu'à **`REFRESH_SAFETY_MARGIN` secondes avant son expiration dure** (défaut : 60 s). Le cache vit en mémoire, dans l'instance du client : deux instances, ou deux processus PHP, font chacun leur propre échange — sauf s'ils partagent un cache, voir ci-dessous.
 
 Concrètement, si l'IdP retourne `expires_in: 3600`, le cache est valide pendant ~3540 secondes (59 minutes), puis le prochain appel déclenche un nouvel échange.
 
@@ -72,6 +74,40 @@ $client->get( '/widgets' ) ;
 
 La marge de sécurité de 60 secondes protège contre les dérives d'horloge entre l'hôte consommateur et l'IdP. Gardez les horloges système synchronisées (NTP) : la marge est une constante de classe lue par `self::`, une sous-classe ne peut donc pas la changer.
 
+## Partager le token entre processus
+
+La mémoire du client suffit à une tâche planifiée : un processus, beaucoup d'appels, un seul token. Elle ne suffit pas à une application web sous PHP-FPM, où chaque requête construit un nouveau client et le perd à la fin : **chaque requête ferait son propre échange** — un aller-retour de plus vers l'IdP par appel, et un IdP qui peut répondre `429` pendant une rafale.
+
+Donnez au client un cache [PSR-16](https://www.php-fig.org/psr/psr-16/) partagé par les processus de l'application, par l'argument facultatif `cache` du constructeur ou de `fromKeyfile()` :
+
+```php
+use oihana\m2m\M2MApiClient ;
+use Symfony\Component\Cache\Adapter\ApcuAdapter ;
+use Symfony\Component\Cache\Psr16Cache ;
+
+$client = M2MApiClient::fromKeyfile
+(
+    '/etc/acme/keyfile.json' ,
+    cache : new Psr16Cache( new ApcuAdapter( 'm2m' ) )
+) ;
+```
+
+Toute implémentation PSR-16 convient (`symfony/cache`, `laminas/laminas-cache`, `matthiasmullie/scrapbook`…), avec `psr/simple-cache` 1, 2 ou 3. `getToken()` :
+
+1. rend le token en mémoire s'il est encore valable ;
+2. sinon lit le cache partagé : une entrée lisible, valable au-delà de la marge de sécurité, est reprise en mémoire et rendue — **sans échange** ;
+3. sinon fait l'échange, garde le token en mémoire **et** l'écrit dans le cache.
+
+L'entrée contient le token et son expiration (`oihana\m2m\schema\CachedTokenField`), et vit jusqu'à `REFRESH_SAFETY_MARGIN` secondes avant cette expiration : le cache la jette au moment où le client la renouvellerait. Un token qui vit moins que la marge n'est pas écrit. Une entrée illisible est ignorée, et remplacée par l'échange suivant.
+
+La clé de l'entrée est dérivée de ce qui identifie le token — le token endpoint, l'identifiant de la clé, le compte et le scope : deux keyfiles, ou un keyfile avec deux scopes, ne partagent jamais une entrée. Elle s'écrit `oihana.m2m.` suivi de 32 caractères hexadécimaux, ne contient aucun secret, et tient dans les 64 caractères que tout cache PSR-16 accepte. Surchargez `buildCacheKey()` pour y ajouter votre propre préfixe.
+
+**Un cache en panne ne fait jamais échouer un appel.** Une erreur à la lecture, à l'écriture ou à l'effacement de l'entrée est avalée : le client continue comme sans cache. Chaque erreur arrive dans le hook `onCacheFailure( Throwable $error )`, vide par défaut — surchargez-le pour journaliser, voir [advanced/extending-the-client.md](advanced/extending-the-client.md).
+
+> 🔒 **Le cache partagé contient le token d'accès en clair.** Qui le lit peut appeler l'API, avec les droits de l'identité M2M, jusqu'à l'expiration du token. Utilisez un cache **propre au serveur** — APCu, des fichiers lisibles par le seul utilisateur de l'application, un Redis ou un Memcached protégés par mot de passe ou joignables depuis la machine seulement — **jamais un cache partagé** avec d'autres applications ou d'autres clients. Chiffrer l'entrée n'y changerait rien : la clé de chiffrement serait à côté du cache.
+
+Plusieurs processus qui ont besoin d'un token dans la même seconde font chacun un échange, et le dernier écrit gagne : quelques échanges par durée de vie du token, sans verrou (PSR-16 n'en a pas).
+
 ## Retry réactif sur 401
 
 Même avec le rafraîchissement proactif, un token caché peut être rejeté par l'API ressource pour plusieurs raisons :
@@ -86,7 +122,7 @@ Quand l'API ressource retourne **HTTP 401**, `M2MApiClient` lit d'abord le `reas
 
 - Quand le `reason` fait partie de `M2MApiClient::FINAL_UNAUTHORIZED_REASONS` (`account_disabled`, `service_expired`, `service_inactive`), l'API refuse l'identité M2M elle-même et un token neuf n'y changerait rien. Une `ApiResponseException` portant ce reason est levée aussitôt — pas de nouvel échange.
 - Sinon, le client :
-  1. Invalide le token caché (`cachedToken = null`, `cachedExpiresAt = 0`).
+  1. Invalide le token caché (`cachedToken = null`, `cachedExpiresAt = 0`), et l'efface du cache partagé s'il y en a un — sinon le processus suivant reprendrait le token refusé.
   2. Appelle à nouveau `getToken()` — ce qui effectue **un** échange neuf contre l'IdP.
   3. Rejoue la requête originale avec le Bearer fraîchement obtenu.
 
@@ -123,6 +159,8 @@ Pour le timing par requête, héritez de `M2MApiClient` et surchargez `doRequest
 | Constante                                  | Défaut               | Rôle                                                                          |
 |--------------------------------------------|----------------------|-------------------------------------------------------------------------------|
 | `M2MApiClient::ASSERTION_TTL_SECONDS`      | `60`                 | Durée de vie de l'assertion JWT bearer envoyée au token endpoint.             |
+| `M2MApiClient::CACHE_KEY_PREFIX`           | `oihana.m2m.`        | Préfixe de la clé du token dans le cache partagé.                             |
+| `M2MApiClient::CACHE_KEY_HASH_LENGTH`      | `32`                 | Caractères hexadécimaux de l'empreinte sha256 gardés dans cette clé.          |
 | `M2MApiClient::CLOCK_SKEW_SECONDS`         | `5`                  | Secondes dont le `iat` de l'assertion est placé dans le passé.                |
 | `M2MApiClient::DEFAULT_TOKEN_TTL`          | `3600`               | TTL de repli quand l'IdP omet `expires_in` dans sa réponse.                   |
 | `M2MApiClient::REFRESH_SAFETY_MARGIN`      | `60`                 | Rafraîchir le token caché ce nombre de secondes avant son expiration dure.    |

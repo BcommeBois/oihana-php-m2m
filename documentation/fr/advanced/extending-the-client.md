@@ -8,11 +8,13 @@
 
 | Méthode                                                                                                 | Rôle                                                                                                 |
 |---------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| `buildCacheKey() :string`                                                                               | Construit la clé du token dans le cache partagé. À surcharger pour ajouter un préfixe propre à votre application. |
 | `buildUrl( string $path ) :string`                                                                      | Construit l'URL absolue d'un chemin et vérifie qu'elle reste sur l'hôte de l'API. À surcharger seulement pour durcir la vérification ; appelez toujours `parent::buildUrl()`. |
 | `call( string $method , string $path , ?array $body = null ) :array`                                    | Le cycle complet d'une requête : URL, token, retry sur 401, traduction des erreurs, décodage.        |
 | `doRequest( string $method , string $url , ?array $body , string $token ) :ResponseInterface`           | Envoie une requête avec le Bearer. Injecter des en-têtes (tenant, corrélation, observabilité), chronométrer l'appel. |
 | `decodeResponse( ResponseInterface $response ) :array`                                                  | Décode le corps d'une réponse **2xx**. Supporter des payloads non-JSON, imposer une enveloppe typée, … |
 | `isFinalUnauthorized( ?string $reason ) :bool`                                                          | Dit si un `401` portant ce `reason` ne doit PAS être réessayé. Par défaut : `FINAL_UNAUTHORIZED_REASONS`. |
+| `onCacheFailure( Throwable $error ) :void`                                                              | Reçoit chaque erreur du cache partagé, que le client avale. Vide par défaut : à surcharger pour journaliser. |
 | `readRetryAfter( ResponseInterface $response ) :?int`                                                   | Lit l'en-tête `Retry-After` (secondes ou date HTTP) d'une réponse.                                   |
 | `toApiResponseException( ResponseInterface $response ) :ApiResponseException`                           | Construit l'exception d'une réponse non-2xx, en lisant `reason` et `details` (ou `message`) dans son corps JSON. |
 
@@ -258,11 +260,35 @@ class AcmeErrorsM2MClient extends M2MApiClient
 
 Le `reason` construit ici est aussi celui que reçoit `isFinalUnauthorized()` pour un `401`.
 
+## Exemple 6 — journaliser les pannes du cache partagé
+
+Un cache partagé en panne ne fait jamais échouer un appel : le client avale l'erreur et fait un échange à la place. Pour que ce ne reste pas muet, journalisez ce que reçoit `onCacheFailure()` :
+
+```php
+use oihana\m2m\M2MApiClient;
+use Psr\Log\LoggerInterface;
+use Psr\SimpleCache\CacheInterface;
+
+class LoggedCacheM2MClient extends M2MApiClient
+{
+    public function __construct( #[\SensitiveParameter] array $keyfile , CacheInterface $cache , private LoggerInterface $logger )
+    {
+        parent::__construct( $keyfile , cache : $cache ) ;
+    }
+
+    protected function onCacheFailure( \Throwable $error ) :void
+    {
+        $this->logger->warning( 'M2M token cache unavailable: ' . $error->getMessage() ) ;
+    }
+}
+```
+
 ## Remplacer l'échange de token
 
 `getToken()` est public et peut être surchargé — pour un autre algorithme de signature, des claims supplémentaires, ou un autre grant. Trois contraintes avant de s'y lancer :
 
 - **L'état du parent est privé** : le cache de token, le client Guzzle, le keyfile, l'issuer, le scope et le chemin du token endpoint. Votre sous-classe garde ses propres copies, depuis ses arguments de constructeur, et son propre cache.
+- **Le cache partagé appartient au `getToken()` du parent.** Une surcharge qui n'appelle pas `parent::getToken()` ne le lit ni ne l'écrit.
 - **Le retry sur 401 s'appuie sur le cache.** Sur un `401`, `call()` vide le cache du parent, puis rappelle `getToken()`. Une sous-classe qui a son propre cache doit le vider aussi, sinon elle rend le token périmé et le rejeu finit en `KeyfileInvalidException`. L'endroit le plus simple est `doRequest()` :
 
   ```php

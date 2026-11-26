@@ -15,6 +15,7 @@ use GuzzleHttp\Psr7\Uri ;
 use GuzzleHttp\RequestOptions ;
 
 use Psr\Http\Message\ResponseInterface ;
+use Psr\SimpleCache\CacheInterface ;
 
 use oihana\m2m\enums\AuthScheme ;
 use oihana\m2m\enums\HttpHeader ;
@@ -24,6 +25,7 @@ use oihana\m2m\exceptions\IdentityProviderUnavailableException ;
 use oihana\m2m\exceptions\KeyfileInvalidException ;
 use oihana\m2m\files\FileMimeType ;
 use oihana\m2m\schema\ApiErrorField ;
+use oihana\m2m\schema\CachedTokenField ;
 use oihana\m2m\schema\JWTAlgorithm ;
 use oihana\m2m\schema\JwtClaim ;
 use oihana\m2m\schema\Keyfile ;
@@ -62,6 +64,12 @@ use oihana\m2m\schema\TokenResponseField ;
  * - **Proactive refresh** — the access token is cached in memory with
  *   its `expires_in` and reused until {@see self::REFRESH_SAFETY_MARGIN}
  *   seconds before its expiration.
+ * - **Shared cache (optional)** — given a PSR-16 cache, the client also
+ *   writes the token there and reads it back first : the processes of a
+ *   web application (PHP-FPM) share one token instead of performing one
+ *   exchange per request. A failing cache never fails a call : the client
+ *   then behaves as without cache, and reports the error to
+ *   {@see self::onCacheFailure()}.
  * - **Reactive retry on 401** — when the resource API rejects the
  *   Bearer as stale, the client invalidates its cache, performs ONE
  *   fresh exchange, and replays the request once. A `401` whose
@@ -87,6 +95,8 @@ use oihana\m2m\schema\TokenResponseField ;
  *   never leaves the identity provider host.
  * - The private key and the access token are masked from `var_dump()`
  *   and stack traces, and the client cannot be serialized.
+ * - The shared cache holds the access token in clear : give the client a
+ *   cache private to the server, never one shared with other applications.
  *
  * The token endpoint path defaults to `/oauth/v2/token` (Zitadel
  * convention) and may be overridden via the `$tokenPath` constructor
@@ -127,6 +137,10 @@ class M2MApiClient
      * @param bool                 $allowInsecure Accept `http://` URLs for the issuer and the API. For local
      *                                            tests only — 🚨 never in production : the assertion and the
      *                                            token would travel in clear.
+     * @param ?CacheInterface      $cache         Optional PSR-16 cache shared by the processes of the application,
+     *                                            to keep the access token between two requests. 🔒 It holds the
+     *                                            token in clear : a cache private to the server (APCu, local
+     *                                            files, a private Redis or Memcached), never a shared one.
      *
      * @throws RuntimeException         When the keyfile lacks the required fields, or when `issuer` /
      *                                  `apiBaseUrl` cannot be resolved from either the keyfile or an override.
@@ -140,8 +154,9 @@ class M2MApiClient
         ?string $apiBaseUrl    = null ,
         ?Client $http          = null ,
         ?string $scope         = null ,
-        ?string $tokenPath     = null ,
-        bool    $allowInsecure = false
+        ?string         $tokenPath     = null ,
+        bool            $allowInsecure = false ,
+        ?CacheInterface $cache         = null
     )
     {
         if
@@ -190,6 +205,7 @@ class M2MApiClient
             $resolvedTokenPath = '/' . $resolvedTokenPath ;
         }
 
+        $this->cache      = $cache ;
         $this->keyfile    = $keyfile ;
         $this->issuer     = $this->assertBaseUrl( rtrim( $resolvedIssuer     , '/' ) , Keyfile::ISSUER       , $allowInsecure ) ;
         $this->apiBaseUrl = $this->assertBaseUrl( rtrim( $resolvedApiBaseUrl , '/' ) , Keyfile::API_BASE_URL , $allowInsecure ) ;
@@ -209,6 +225,19 @@ class M2MApiClient
      * consumed immediately by the IdP and never replayed.
      */
     public const int ASSERTION_TTL_SECONDS = 60 ;
+
+    /**
+     * Number of hexadecimal characters of the sha256 digest kept in the cache
+     * key : 128 bits, and a key of 43 characters with its prefix, within the
+     * 64 characters every PSR-16 cache must accept.
+     */
+    public const int CACHE_KEY_HASH_LENGTH = 32 ;
+
+    /**
+     * Prefix of the key under which the access token is written in the shared
+     * cache. See {@see self::buildCacheKey()}.
+     */
+    public const string CACHE_KEY_PREFIX = 'oihana.m2m.' ;
 
     /**
      * Seconds the `iat` of the assertion is set in the past, so that a
@@ -275,6 +304,12 @@ class M2MApiClient
     private string $apiBaseUrl ;
 
     /**
+     * Optional PSR-16 cache shared by the processes of the application, where
+     * the access token is kept between two requests. `null` : memory only.
+     */
+    private ?CacheInterface $cache ;
+
+    /**
      * Cached access token returned by the IdP at the most recent
      * exchange. 🔒 A secret : masked by {@see self::__debugInfo()}.
      * Reset to `null` on a 401 retry to force a fresh exchange.
@@ -336,6 +371,7 @@ class M2MApiClient
         return
         [
             'apiBaseUrl'      => $this->apiBaseUrl ,
+            'cache'           => $this->cache === null ? null : $this->cache::class ,
             'cachedExpiresAt' => $this->cachedExpiresAt ,
             'cachedToken'     => $this->cachedToken === null ? null : self::MASK ,
             'issuer'          => $this->issuer ,
@@ -399,6 +435,8 @@ class M2MApiClient
      * @param ?string $scope         Optional override for `keyfile.scope`.
      * @param ?string $tokenPath     Optional override for the token endpoint path. See {@see __construct}.
      * @param bool    $allowInsecure Accept `http://` URLs — for local tests only. See {@see __construct}.
+     * @param ?CacheInterface $cache Optional PSR-16 cache to keep the access token between two requests.
+     *                               See {@see __construct}.
      *
      * @return self The freshly constructed M2M client.
      *
@@ -413,8 +451,9 @@ class M2MApiClient
         ?string $apiBaseUrl    = null ,
         ?Client $http          = null ,
         ?string $scope         = null ,
-        ?string $tokenPath     = null ,
-        bool    $allowInsecure = false
+        ?string         $tokenPath     = null ,
+        bool            $allowInsecure = false ,
+        ?CacheInterface $cache         = null
     )
     :self
     {
@@ -433,7 +472,7 @@ class M2MApiClient
         }
 
         /** @var array<string, mixed> $decoded */
-        return new self( $decoded , $issuer , $apiBaseUrl , $http , $scope , $tokenPath , $allowInsecure ) ;
+        return new self( $decoded , $issuer , $apiBaseUrl , $http , $scope , $tokenPath , $allowInsecure , $cache ) ;
     }
 
     /**
@@ -455,9 +494,11 @@ class M2MApiClient
     }
 
     /**
-     * Returns a valid access token. Performs a fresh exchange against
-     * the identity provider when the cached token is missing or about
-     * to expire.
+     * Returns a valid access token : the one in memory, else the one of the
+     * shared cache, else a fresh exchange against the identity provider. A
+     * token about to expire ({@see self::REFRESH_SAFETY_MARGIN}) is not reused.
+     * A freshly exchanged token is kept in memory and written in the shared
+     * cache.
      *
      * The JWT bearer assertion uses {@see Keyfile::USER_ID} as both
      * `iss` and `sub` when present (service-account keyfiles), and
@@ -480,6 +521,18 @@ class M2MApiClient
         if( $this->cachedToken !== null && time() < $this->cachedExpiresAt - self::REFRESH_SAFETY_MARGIN )
         {
             return $this->cachedToken ;
+        }
+
+        $shared = $this->readCachedToken() ;
+
+        if( $shared !== null )
+        {
+            [ $token , $expiresAt ] = $shared ;
+
+            $this->cachedToken     = $token ;
+            $this->cachedExpiresAt = $expiresAt ;
+
+            return $token ;
         }
 
         $now      = time() ;
@@ -549,11 +602,16 @@ class M2MApiClient
             ) ;
         }
 
-        $expiresIn             = $payload[ TokenResponseField::EXPIRES_IN ] ?? self::DEFAULT_TOKEN_TTL ;
-        $this->cachedToken     = $payload[ TokenResponseField::ACCESS_TOKEN ] ;
-        $this->cachedExpiresAt = $now + ( is_int( $expiresIn ) ? $expiresIn : ( is_numeric( $expiresIn ) ? (int) $expiresIn : self::DEFAULT_TOKEN_TTL ) ) ;
+        $expiresIn = $payload[ TokenResponseField::EXPIRES_IN ] ?? self::DEFAULT_TOKEN_TTL ;
+        $token     = $payload[ TokenResponseField::ACCESS_TOKEN ] ;
+        $expiresAt = $now + ( is_int( $expiresIn ) ? $expiresIn : ( is_numeric( $expiresIn ) ? (int) $expiresIn : self::DEFAULT_TOKEN_TTL ) ) ;
 
-        return $this->cachedToken ;
+        $this->cachedToken     = $token ;
+        $this->cachedExpiresAt = $expiresAt ;
+
+        $this->writeCachedToken( $token , $expiresAt ) ;
+
+        return $token ;
     }
 
     /**
@@ -611,6 +669,30 @@ class M2MApiClient
     public function put( string $path , array $body ) :array
     {
         return $this->call( HttpMethod::PUT , $path , $body ) ;
+    }
+
+    /**
+     * Builds the key under which the access token is written in the shared
+     * cache. It is derived from what identifies the token : the token endpoint
+     * (issuer + path), the key id, the account (`userId`, else `clientId`) and
+     * the scope. Two keyfiles, or one keyfile with two scopes, never share an
+     * entry. The key holds no secret, and no character PSR-16 reserves.
+     *
+     * Extension hook : override to add a prefix of your own application.
+     *
+     * @return string The cache key.
+     */
+    protected function buildCacheKey() :string
+    {
+        $identity = json_encode
+        ([
+            $this->issuer . $this->tokenPath ,
+            $this->keyfile[ Keyfile::KEY_ID    ] ?? null ,
+            $this->keyfile[ Keyfile::USER_ID   ] ?? $this->keyfile[ Keyfile::CLIENT_ID ] ?? null ,
+            $this->scope ,
+        ]) ;
+
+        return self::CACHE_KEY_PREFIX . substr( hash( 'sha256' , (string) $identity ) , 0 , self::CACHE_KEY_HASH_LENGTH ) ;
     }
 
     /**
@@ -684,10 +766,12 @@ class M2MApiClient
                 throw $refusal ;
             }
 
-            // The cached token is stale (or never was valid) : drop it, force
-            // a fresh exchange, replay the request once.
+            // The cached token is stale (or never was valid) : drop it, from
+            // the shared cache too, force a fresh exchange, replay the request once.
             $this->cachedToken     = null ;
             $this->cachedExpiresAt = 0 ;
+
+            $this->forgetCachedToken() ;
 
             $response = $this->doRequest( $method , $url , $body , $this->getToken() ) ;
 
@@ -797,6 +881,22 @@ class M2MApiClient
     }
 
     /**
+     * Receives every error of the shared cache, at the reading, the writing or
+     * the deletion of the token. The error is swallowed : the client goes on
+     * as without cache (one exchange instead of a cached token).
+     *
+     * Extension hook : does nothing by default. Override to log the errors, so
+     * that a failing cache does not stay silent.
+     *
+     * @param Throwable $error The error raised by the cache.
+     *
+     * @return void
+     */
+    protected function onCacheFailure( Throwable $error ) :void
+    {
+    }
+
+    /**
      * Reads the `Retry-After` header of an answer : a number of seconds, or an
      * HTTP date turned into the seconds left until it.
      *
@@ -887,6 +987,73 @@ class M2MApiClient
     }
 
     /**
+     * Deletes the access token from the shared cache, if any.
+     *
+     * @return void
+     */
+    private function forgetCachedToken() :void
+    {
+        if( $this->cache === null )
+        {
+            return ;
+        }
+
+        try
+        {
+            $this->cache->delete( $this->buildCacheKey() ) ;
+        }
+        catch( Throwable $e )
+        {
+            $this->onCacheFailure( $e ) ;
+        }
+    }
+
+    /**
+     * Reads the access token of the shared cache, if any.
+     *
+     * @return array{0: string, 1: int}|null The token and its expiration, or `null` when there is no cache, no
+     *                                       entry, an unreadable entry, or a token about to expire.
+     */
+    private function readCachedToken() :?array
+    {
+        if( $this->cache === null )
+        {
+            return null ;
+        }
+
+        try
+        {
+            $entry = $this->cache->get( $this->buildCacheKey() ) ;
+        }
+        catch( Throwable $e )
+        {
+            $this->onCacheFailure( $e ) ;
+            return null ;
+        }
+
+        if( !is_array( $entry ) )
+        {
+            return null ;
+        }
+
+        $token     = $entry[ CachedTokenField::TOKEN      ] ?? null ;
+        $expiresAt = $entry[ CachedTokenField::EXPIRES_AT ] ?? null ;
+
+        if
+        (
+               !is_string( $token )
+            || $token === ''
+            || !is_int( $expiresAt )
+            || time() >= $expiresAt - self::REFRESH_SAFETY_MARGIN
+        )
+        {
+            return null ;
+        }
+
+        return [ $token , $expiresAt ] ;
+    }
+
+    /**
      * Signs the JWT bearer assertion sent to the token endpoint.
      *
      * @param int $now The current Unix timestamp.
@@ -922,6 +1089,48 @@ class M2MApiClient
         catch( Throwable $e )
         {
             throw new KeyfileInvalidException( 'The private key of the keyfile cannot sign the assertion.' , previous : $e ) ;
+        }
+    }
+
+    /**
+     * Writes the access token in the shared cache, if any. The entry lives
+     * until {@see self::REFRESH_SAFETY_MARGIN} seconds before the token's
+     * expiration : a token that short-lived is not written.
+     *
+     * @param string $token     The access token.
+     * @param int    $expiresAt The Unix timestamp at which the token expires.
+     *
+     * @return void
+     */
+    private function writeCachedToken( #[SensitiveParameter] string $token , int $expiresAt ) :void
+    {
+        if( $this->cache === null )
+        {
+            return ;
+        }
+
+        $ttl = $expiresAt - time() - self::REFRESH_SAFETY_MARGIN ;
+
+        if( $ttl <= 0 )
+        {
+            return ;
+        }
+
+        try
+        {
+            $this->cache->set
+            (
+                $this->buildCacheKey() ,
+                [
+                    CachedTokenField::TOKEN      => $token ,
+                    CachedTokenField::EXPIRES_AT => $expiresAt ,
+                ] ,
+                $ttl
+            ) ;
+        }
+        catch( Throwable $e )
+        {
+            $this->onCacheFailure( $e ) ;
         }
     }
 }

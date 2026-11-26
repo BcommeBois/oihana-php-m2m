@@ -9,7 +9,7 @@ Ce guide vous emmène d'un `composer require` neuf à un appel API authentifié 
 - Un **keyfile JSON** pour un compte de service M2M, fourni par l'administrateur de l'API. Voir [keyfile-format.md](keyfile-format.md) pour le schéma.
 - L'**URL de base** de l'API, l'**URL de l'émetteur** (issuer) de l'IdP, et le **scope OAuth2** demandé. Les keyfiles modernes les portent déjà — vous n'en avez besoin qu'avec un keyfile legacy ou pour les surcharger à l'exécution.
 
-La bibliothèque n'installe que deux paquets : `firebase/php-jwt` (pour signer l'assertion) et `guzzlehttp/guzzle` (pour le dialogue HTTP).
+La bibliothèque installe deux paquets : `firebase/php-jwt` (pour signer l'assertion) et `guzzlehttp/guzzle` (pour le dialogue HTTP), plus les interfaces PSR-16 (`psr/simple-cache`) pour le cache partagé facultatif.
 
 ## Étape 1 — Installer
 
@@ -137,13 +137,30 @@ $accessToken = $client->getToken() ;  // déclenche l'échange IdP (ou retourne 
 
 Le token retourné peut aussi être passé à une bibliothèque HTTP tierce si vous avez besoin d'un appel ponctuel hors de `M2MApiClient`.
 
+## Étape 8 — (Optionnel) Partager le token entre processus
+
+Une tâche planifiée (un processus, beaucoup d'appels) n'a besoin de rien de plus : le client réutilise son token pendant ~59 minutes. Une **application web** sous PHP-FPM construit un nouveau client à chaque requête : sans cache partagé, chaque requête fait son propre échange de token. Passez un cache PSR-16 propre au serveur :
+
+```php
+use Symfony\Component\Cache\Adapter\ApcuAdapter ;
+use Symfony\Component\Cache\Psr16Cache ;
+
+$client = M2MApiClient::fromKeyfile
+(
+    '/etc/acme/keyfile.json' ,
+    cache : new Psr16Cache( new ApcuAdapter( 'm2m' ) )
+) ;
+```
+
+Le cache contient le token d'accès en clair : jamais un cache partagé avec d'autres applications. Voir [token-lifecycle.md](token-lifecycle.md#partager-le-token-entre-processus).
+
 ## Garder le client hors des logs et des caches
 
 Le client détient une clé privée et, une fois pré-chauffé, un token d'accès. Il les protège de lui-même :
 
 - `var_dump()` et `print_r()` affichent `***` (`M2MApiClient::MASK`) à la place de la clé privée et du token caché ;
 - l'argument keyfile porte `#[\SensitiveParameter]` : il n'apparaît pas dans les traces de pile ;
-- `serialize()` lève une `LogicException` — ne placez pas le client en session ni en cache, reconstruisez-le là où vous en avez besoin.
+- `serialize()` lève une `LogicException` — ne placez pas le client en session ni en cache, reconstruisez-le là où vous en avez besoin ; pour garder le token entre deux requêtes, passez un cache partagé (étape 8).
 
 ## Suite
 

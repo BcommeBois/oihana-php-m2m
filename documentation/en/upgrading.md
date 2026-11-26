@@ -1,5 +1,9 @@
 # Upgrading from 1.x to 2.0
 
+> **From 2.0 to 2.1 : nothing to do.** 2.1 adds an optional shared cache of the access token (the `cache` argument
+> of the constructor and of `fromKeyfile()`), for web applications that build a client at each request. Without it,
+> the client behaves exactly as in 2.0. See [token-lifecycle.md](token-lifecycle.md#sharing-the-token-between-processes).
+
 2.0 changes how failures are reported, and trims the dependencies. Most callers only need to update their `catch`
 blocks.
 

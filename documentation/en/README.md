@@ -11,11 +11,11 @@
 
 ### Upgrading
 
-- [Upgrading from 1.x to 2.0](upgrading.md) — the breaking changes of 2.0 and how to adapt your code.
+- [Upgrading from 1.x to 2.0](upgrading.md) — the breaking changes of 2.0 and how to adapt your code (2.0 → 2.1 : nothing to do).
 
 ### Runtime behaviour
 
-- [Token lifecycle](token-lifecycle.md) — caching, proactive refresh, reactive retry on 401.
+- [Token lifecycle](token-lifecycle.md) — caching, the shared cache between processes (PSR-16), proactive refresh, reactive retry on 401.
 - [Error handling](error-handling.md) — exception catalogue + recommended recovery actions.
 
 ### Best practices

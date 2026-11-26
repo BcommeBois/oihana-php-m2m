@@ -16,10 +16,11 @@ Designed for [Zitadel](https://zitadel.com) out of the box, compatible with any 
 
 - **Two-line setup** from a self-sufficient keyfile JSON — no global config, no service container required.
 - **Proactive token caching** — one IdP exchange per ~59 minutes (`REFRESH_SAFETY_MARGIN`).
+- **Optional shared cache (PSR-16)** — the processes of a web application (PHP-FPM) share one token instead of performing one exchange per request ; a failing cache never fails a call.
 - **Reactive 401 retry** — handles clock drift and premature revocation with one transparent re-exchange, and never retries a `401` that a fresh token cannot fix.
 - **Strongly typed errors** — every non-`2xx` answer raises an `ApiResponseException` carrying its status, `reason` and `Retry-After` ; a dead keyfile (`KeyfileInvalidException`) is told apart from an identity provider that is down (`IdentityProviderUnavailableException`).
 - **Secure by default** — `https://` required, the Bearer never leaves the API host, the token endpoint follows no redirection, and the private key never shows in a `var_dump()` or a stack trace.
-- **Few dependencies** — `firebase/php-jwt` and `guzzlehttp/guzzle` only, both majors of each supported.
+- **Few dependencies** — `firebase/php-jwt` and `guzzlehttp/guzzle`, both majors of each supported, plus the PSR-16 interfaces (`psr/simple-cache`).
 - **IdP-agnostic** — defaults to Zitadel's `/oauth/v2/token`, override `$tokenPath` for Auth0, Keycloak, …
 - **Subclass-friendly** — `call()`, `doRequest()`, `decodeResponse()` are `protected` extension hooks for instrumentation, correlation IDs, custom envelopes.
 - **Zero hidden state** — pass your own Guzzle client to inject middlewares (logging, retry-on-5xx, telemetry).
@@ -112,7 +113,8 @@ $client = new M2MApiClient
 ## 🔁 Token lifecycle
 
 - **Proactive refresh** — the access token is cached in memory with its `expires_in` and reused for every call until 60 seconds before its expiration (`REFRESH_SAFETY_MARGIN`). No exchange happens for ~59 minutes on a typical IdP default.
-- **Reactive retry on 401** — if the resource API rejects the cached Bearer (clock drift, premature revocation), the client invalidates its cache, performs **one** fresh exchange, and replays the request once. If the retry still fails with 401, a `KeyfileInvalidException` is thrown.
+- **Shared cache between processes** — pass a PSR-16 cache (`cache :` argument) and the token is written there and read back first : one exchange per token lifetime for the whole application, not one per request. 🔒 The cache holds the token in clear : keep it private to the server.
+- **Reactive retry on 401** — if the resource API rejects the cached Bearer (clock drift, premature revocation), the client invalidates its cache (the shared one too), performs **one** fresh exchange, and replays the request once. If the retry still fails with 401, a `KeyfileInvalidException` is thrown.
 - **Final 401 are not retried** — a `401` whose `reason` says the identity itself is refused (`service_inactive`, `service_expired`, `account_disabled` : `FINAL_UNAUTHORIZED_REASONS`) raises an `ApiResponseException` at once.
 - **Other failures raise at once** — only a `401` triggers the refresh-and-retry ; every other non-`2xx` answer raises an `ApiResponseException`, never masked by a useless re-exchange.
 
@@ -198,7 +200,7 @@ composer test      # PHPUnit
 composer analyse   # PHPStan, level max
 ```
 
-The unit suite covers the constructor contract and the `fromKeyfile` factory, and the critical path without any network : the signed assertion (checked with the public key), the token exchange and its cache, the retry on a stale token, every exception, the request paths and the masking of the secrets — with Guzzle's `MockHandler` and an RSA key generated for the run.
+The unit suite covers the constructor contract and the `fromKeyfile` factory, and the critical path without any network : the signed assertion (checked with the public key), the token exchange and its cache, the shared cache (PSR-16, with a failing cache), the retry on a stale token, every exception, the request paths and the masking of the secrets — with Guzzle's `MockHandler` and an RSA key generated for the run.
 
 ## 🛠 Generating the API documentation
 

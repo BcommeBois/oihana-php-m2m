@@ -1,5 +1,9 @@
 # Passer de la 1.x à la 2.0
 
+> **De la 2.0 à la 2.1 : rien à faire.** La 2.1 ajoute un cache partagé facultatif du token d'accès (l'argument
+> `cache` du constructeur et de `fromKeyfile()`), pour les applications web qui construisent un client à chaque
+> requête. Sans lui, le client se comporte exactement comme en 2.0. Voir [token-lifecycle.md](token-lifecycle.md#partager-le-token-entre-processus).
+
 La 2.0 change la façon dont les échecs sont signalés, et allège les dépendances. La plupart des appelants n'ont qu'à
 revoir leurs blocs `catch`.
 

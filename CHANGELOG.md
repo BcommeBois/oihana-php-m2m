@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-11-26
+
+### Added
+
+- **An optional shared cache of the access token (PSR-16)** : the `cache` argument of the constructor and of
+  `fromKeyfile()` takes a `Psr\SimpleCache\CacheInterface`. `getToken()` reads the token there before exchanging, and
+  writes the exchanged token there, until `REFRESH_SAFETY_MARGIN` seconds before its expiration. The processes of a web
+  application (PHP-FPM) share one token instead of performing one exchange per request. Without the argument, the
+  client behaves exactly as in 2.0.
+- A stale token refused by the API (`401`) is also deleted from the shared cache before the fresh exchange.
+- A failing cache never fails a call : its errors are swallowed and reach the new `onCacheFailure()` hook, empty by
+  default.
+- The `buildCacheKey()` hook, the `CACHE_KEY_PREFIX` and `CACHE_KEY_HASH_LENGTH` constants, and
+  `oihana\m2m\schema\CachedTokenField`.
+- `__debugInfo()` shows the class of the shared cache, never its content.
+- Dependency : `psr/simple-cache` (`^1.0 || ^2.0 || ^3.0`), interfaces only.
+
 ## [2.0.0] - 2026-11-26
 
 ### ⚠️ BREAKING

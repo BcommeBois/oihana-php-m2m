@@ -8,11 +8,13 @@
 
 | Method                                                                                                  | Purpose                                                                                              |
 |---------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| `buildCacheKey() :string`                                                                               | Builds the key of the token in the shared cache. Override to add a prefix of your own application.  |
 | `buildUrl( string $path ) :string`                                                                      | Builds the absolute URL of a path and checks that it stays on the API host. Override only to tighten the check ; always call `parent::buildUrl()`. |
 | `call( string $method , string $path , ?array $body = null ) :array`                                    | The whole request cycle : URL, token, 401 retry, error mapping, decoding.                             |
 | `doRequest( string $method , string $url , ?array $body , string $token ) :ResponseInterface`           | Sends one request with the Bearer. Inject extra headers (tenant, correlation, observability), time the call. |
 | `decodeResponse( ResponseInterface $response ) :array`                                                  | Decodes the body of a **2xx** answer. Support non-JSON payloads, enforce a typed envelope, …         |
 | `isFinalUnauthorized( ?string $reason ) :bool`                                                          | Says whether a `401` with this `reason` must NOT be retried. Defaults to `FINAL_UNAUTHORIZED_REASONS`. |
+| `onCacheFailure( Throwable $error ) :void`                                                              | Receives every error of the shared cache, which the client swallows. Empty by default : override to log. |
 | `readRetryAfter( ResponseInterface $response ) :?int`                                                   | Reads the `Retry-After` header (seconds or HTTP date) of an answer.                                  |
 | `toApiResponseException( ResponseInterface $response ) :ApiResponseException`                           | Builds the exception of a non-2xx answer, reading `reason` and `details` (or `message`) from its JSON body. |
 
@@ -258,11 +260,35 @@ class AcmeErrorsM2MClient extends M2MApiClient
 
 The `reason` built here is also the one `isFinalUnauthorized()` receives for a `401`.
 
+## Example 6 — log the failures of the shared cache
+
+A failing shared cache never fails a call : the client swallows the error and performs an exchange instead. To keep that from staying silent, log what `onCacheFailure()` receives :
+
+```php
+use oihana\m2m\M2MApiClient;
+use Psr\Log\LoggerInterface;
+use Psr\SimpleCache\CacheInterface;
+
+class LoggedCacheM2MClient extends M2MApiClient
+{
+    public function __construct( #[\SensitiveParameter] array $keyfile , CacheInterface $cache , private LoggerInterface $logger )
+    {
+        parent::__construct( $keyfile , cache : $cache ) ;
+    }
+
+    protected function onCacheFailure( \Throwable $error ) :void
+    {
+        $this->logger->warning( 'M2M token cache unavailable: ' . $error->getMessage() ) ;
+    }
+}
+```
+
 ## Replacing the token exchange
 
 `getToken()` is public and can be overridden — for another signing algorithm, extra claims, or another grant. Mind three constraints before doing so :
 
 - **The parent's state is private** : the token cache, the Guzzle client, the keyfile, the issuer, the scope and the token path. Your subclass keeps its own copies, from its constructor arguments, and its own cache.
+- **The shared cache belongs to the parent `getToken()`.** An override that does not call `parent::getToken()` neither reads nor writes it.
 - **The 401 retry relies on the cache.** On a `401`, `call()` empties the parent's cache, then calls `getToken()` again. A subclass with its own cache must empty it too, or it hands the stale token back and the replay ends in a `KeyfileInvalidException`. The simplest place is `doRequest()` :
 
   ```php

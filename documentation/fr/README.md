@@ -11,11 +11,11 @@
 
 ### Mise à niveau
 
-- [Passer de la 1.x à la 2.0](upgrading.md) — les changements incompatibles de la 2.0 et comment adapter votre code.
+- [Passer de la 1.x à la 2.0](upgrading.md) — les changements incompatibles de la 2.0 et comment adapter votre code (2.0 → 2.1 : rien à faire).
 
 ### Comportement à l'exécution
 
-- [Cycle de vie du token](token-lifecycle.md) — cache, rafraîchissement proactif, retry réactif sur 401.
+- [Cycle de vie du token](token-lifecycle.md) — cache, cache partagé entre processus (PSR-16), rafraîchissement proactif, retry réactif sur 401.
 - [Gestion des erreurs](error-handling.md) — catalogue des exceptions et actions de récupération recommandées.
 
 ### Bonnes pratiques

@@ -9,7 +9,7 @@ This guide walks you from a fresh `composer require` to a successful authenticat
 - A **keyfile JSON** for an M2M service account, obtained from the API administrator. See [keyfile-format.md](keyfile-format.md) for the schema.
 - The API's **base URL**, the IdP's **issuer URL**, and the requested **OAuth2 scope**. Modern keyfiles already carry these — you only need them if you're working with a legacy keyfile or want to override at runtime.
 
-The library pulls in two packages only : `firebase/php-jwt` (to sign the assertion) and `guzzlehttp/guzzle` (to talk HTTP).
+The library pulls in two packages : `firebase/php-jwt` (to sign the assertion) and `guzzlehttp/guzzle` (to talk HTTP), plus the PSR-16 interfaces (`psr/simple-cache`) for the optional shared cache.
 
 ## Step 1 — Install
 
@@ -137,13 +137,30 @@ $accessToken = $client->getToken() ;  // performs the token exchange (or returns
 
 The returned token can also be fed to a third-party HTTP library if you need a one-off call outside `M2MApiClient`.
 
+## Step 8 — (Optional) Share the token between processes
+
+A scheduled job (one process, many calls) needs nothing more : the client reuses its token for ~59 minutes. A **web application** under PHP-FPM builds a new client at each request : without a shared cache, every request performs its own token exchange. Pass a PSR-16 cache private to the server :
+
+```php
+use Symfony\Component\Cache\Adapter\ApcuAdapter ;
+use Symfony\Component\Cache\Psr16Cache ;
+
+$client = M2MApiClient::fromKeyfile
+(
+    '/etc/acme/keyfile.json' ,
+    cache : new Psr16Cache( new ApcuAdapter( 'm2m' ) )
+) ;
+```
+
+The cache holds the access token in clear : never a cache shared with other applications. See [token-lifecycle.md](token-lifecycle.md#sharing-the-token-between-processes).
+
 ## Keep the client out of logs and caches
 
 The client holds a private key and, once warmed, an access token. It protects them on its own :
 
 - `var_dump()` and `print_r()` show `***` (`M2MApiClient::MASK`) in place of the private key and of the cached token ;
 - the keyfile argument carries `#[\SensitiveParameter]`, so it does not appear in stack traces ;
-- `serialize()` throws a `LogicException` — do not put the client in a session or a cache, build it again where you need it.
+- `serialize()` throws a `LogicException` — do not put the client in a session or a cache, build it again where you need it ; to keep the token between requests, pass a shared cache (step 8).
 
 ## Next steps
 
